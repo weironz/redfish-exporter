@@ -13,20 +13,94 @@ use tokio::{
 const PROCESSORS: &str = "/redfish/v1/Systems/HGX_Baseboard_0/Processors";
 const MEMORY: &str = "/redfish/v1/Systems/HGX_Baseboard_0/Memory";
 const REPORT: &str = "/redfish/v1/TelemetryService/MetricReports/HGX_MemoryMetrics_0";
-const LIMIT: u8 = 35;
+const LIMIT: u8 = 43;
+const ROUND_DEADLINE: Duration = Duration::from_secs(60);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const RETRY_DELAY: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy)]
+struct Config {
+    deadline: Duration,
+    request_timeout: Duration,
+    retry_delay: Duration,
+    limit: u8,
+}
+
+const DEFAULT_CONFIG: Config = Config {
+    deadline: ROUND_DEADLINE,
+    request_timeout: REQUEST_TIMEOUT,
+    retry_delay: RETRY_DELAY,
+    limit: LIMIT,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadError {
+    Http(u16),
+    Timeout,
+    Transport,
+    InvalidJson,
+    TooLarge,
+    Blocked,
+    DeadlineExceeded,
+    BudgetExhausted,
+    Stopped,
+}
+
+impl ReadError {
+    fn from_fetch(err: FetchError) -> Self {
+        match err {
+            FetchError::Http(code) => Self::Http(code),
+            FetchError::Timeout => Self::Timeout,
+            FetchError::Transport => Self::Transport,
+            FetchError::InvalidJson => Self::InvalidJson,
+            FetchError::TooLarge => Self::TooLarge,
+        }
+    }
+
+    fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Transport | Self::Http(500..=599)
+        )
+    }
+
+    fn reason(self) -> String {
+        match self {
+            Self::Http(code) => format!("http_{code}"),
+            Self::Timeout => "timeout".into(),
+            Self::Transport => "transport".into(),
+            Self::InvalidJson => "invalid_json".into(),
+            Self::TooLarge => "body_too_large".into(),
+            Self::Blocked => "blocked".into(),
+            Self::DeadlineExceeded => "deadline_exceeded".into(),
+            Self::BudgetExhausted => "budget_exhausted".into(),
+            Self::Stopped => "stopped".into(),
+        }
+    }
+}
 
 struct Reader<'a> {
     target: &'a Target,
     inflight: &'a Semaphore,
     deadline: Instant,
+    request_timeout: Duration,
+    retry_delay: Duration,
+    limit: u8,
     requests: u8,
     stopped: bool,
 }
 
 impl Reader<'_> {
-    async fn read(&mut self, path: &str) -> Option<Value> {
-        if self.stopped || self.requests >= LIMIT || self.deadline <= Instant::now() {
-            return None;
+    async fn read_once(&mut self, path: &str) -> Result<Value, ReadError> {
+        if self.stopped {
+            return Err(ReadError::Stopped);
+        }
+        if self.requests >= self.limit {
+            return Err(ReadError::BudgetExhausted);
+        }
+        if self.deadline <= Instant::now() {
+            self.stopped = true;
+            return Err(ReadError::DeadlineExceeded);
         }
         self.requests += 1;
         // Queue behind a baseline scrape, but give it the fair mutex again
@@ -38,7 +112,7 @@ impl Reader<'_> {
             }
             let value = self
                 .target
-                .get_with_timeout(path, self.inflight, Duration::from_secs(4))
+                .get_with_timeout(path, self.inflight, self.request_timeout)
                 .await;
             if matches!(value, Err(FetchError::Http(403))) {
                 self.target.note_forbidden().await;
@@ -47,12 +121,54 @@ impl Reader<'_> {
         })
         .await;
         match result {
-            Ok(Some(Ok(value))) => Some(value),
-            Ok(Some(Err(FetchError::Http(403)))) | Ok(None) | Err(_) => {
+            Ok(Some(Ok(value))) => Ok(value),
+            Ok(Some(Err(FetchError::Http(403)))) => {
                 self.stopped = true;
-                None
+                Err(ReadError::Http(403))
             }
-            Ok(Some(Err(_))) => None,
+            Ok(None) => {
+                self.stopped = true;
+                Err(ReadError::Blocked)
+            }
+            Err(_) => {
+                self.stopped = true;
+                Err(ReadError::DeadlineExceeded)
+            }
+            Ok(Some(Err(err))) => Err(ReadError::from_fetch(err)),
+        }
+    }
+
+    async fn read(&mut self, path: &str) -> Result<Value, ReadError> {
+        match self.read_once(path).await {
+            Ok(value) => Ok(value),
+            Err(err) if err.retryable() => {
+                if self.stopped || self.requests >= self.limit {
+                    return Err(err);
+                }
+                let now = Instant::now();
+                if self.deadline <= now {
+                    self.stopped = true;
+                    return Err(err);
+                }
+                if !self.retry_delay.is_zero() {
+                    let delay = self
+                        .retry_delay
+                        .min(self.deadline.saturating_duration_since(now));
+                    if !delay.is_zero() {
+                        time::sleep(delay).await;
+                    }
+                    if self.deadline <= Instant::now() {
+                        self.stopped = true;
+                        return Err(err);
+                    }
+                }
+                match self.read_once(path).await {
+                    Ok(value) => Ok(value),
+                    Err(ReadError::BudgetExhausted | ReadError::Stopped) => Err(err),
+                    Err(retry_err) => Err(retry_err),
+                }
+            }
+            Err(err) => Err(err),
         }
     }
 }
@@ -155,38 +271,112 @@ fn reset_marker(doc: &Value) -> Option<String> {
     (!values.is_empty()).then(|| serde_json::to_string(&values).expect("JSON map"))
 }
 
-pub async fn collect(target: &Target, inflight: &Semaphore, floors: &Floors) -> Round {
+fn warn_incomplete(
+    name: &str,
+    observed_memory_gpus: usize,
+    observed_processor_gpus: usize,
+    reader: &Reader<'_>,
+    out: &Round,
+) {
+    let missing_gpus = if out.missing_slots.is_empty() {
+        "none".to_owned()
+    } else {
+        out.missing_slots
+            .iter()
+            .map(|(slot, reason)| format!("{slot}:{reason}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let reasons = if out.reasons.is_empty() {
+        "partial_slots".to_owned()
+    } else {
+        out.reasons.join(",")
+    };
+    tracing::warn!(
+        target = name,
+        observed_memory_gpus,
+        observed_processor_gpus,
+        requests = reader.requests,
+        stopped = reader.stopped,
+        missing_gpus = %missing_gpus,
+        reasons = %reasons,
+        "incomplete GPU memory round"
+    );
+}
+
+pub async fn collect(name: &str, target: &Target, inflight: &Semaphore, floors: &Floors) -> Round {
+    collect_with_config(name, target, inflight, floors, DEFAULT_CONFIG).await
+}
+
+async fn collect_with_config(
+    name: &str,
+    target: &Target,
+    inflight: &Semaphore,
+    floors: &Floors,
+    config: Config,
+) -> Round {
     let mut reader = Reader {
         target,
         inflight,
-        deadline: Instant::now() + Duration::from_secs(45),
+        deadline: Instant::now() + config.deadline,
+        request_timeout: config.request_timeout,
+        retry_delay: config.retry_delay,
+        limit: config.limit,
         requests: 0,
         stopped: false,
     };
     let mut out = Round::default();
-    let Some(memory) = reader.read(&format!("{MEMORY}?$expand=*($levels=1)")).await else {
-        return out;
+    let mut slot_issues = BTreeMap::new();
+    let mut round_reasons = Vec::new();
+    let memory = match reader.read(&format!("{MEMORY}?$expand=*($levels=1)")).await {
+        Ok(value) => value,
+        Err(err) => {
+            round_reasons.push(format!("memory_collection:{}", err.reason()));
+            for i in 0..8 {
+                slot_issues.insert(
+                    format!("GPU_{i}"),
+                    format!("memory_collection:{}", err.reason()),
+                );
+            }
+            out.missing_slots = slot_issues;
+            out.reasons = round_reasons;
+            warn_incomplete(name, 0, 0, &reader, &out);
+            return out;
+        }
     };
+    if !complete_members(&memory, 8) {
+        round_reasons.push("memory_collection_incomplete".into());
+    }
     let mut members = BTreeMap::new();
     let mut duplicate = BTreeSet::new();
     for entry in memory["Members"].as_array().into_iter().flatten().take(8) {
         let item = match entry["Id"].as_str() {
             Some(_) => entry.clone(),
             None => {
-                let Some(path) = entry["@odata.id"].as_str().filter(|p| {
-                    p.strip_prefix(MEMORY)
-                        .and_then(|v| v.strip_prefix('/'))
-                        .and_then(|v| v.strip_suffix("_DRAM_0"))
-                        .and_then(gpu_slot)
-                        .is_some()
+                let Some((path, slot)) = entry["@odata.id"].as_str().and_then(|p| {
+                    let slot = p
+                        .strip_prefix(MEMORY)?
+                        .strip_prefix('/')?
+                        .strip_suffix("_DRAM_0")
+                        .and_then(gpu_slot)?;
+                    Some((p, slot))
                 }) else {
                     continue;
                 };
-                let Some(item) = reader.read(path).await else {
-                    continue;
+                let item = match reader.read(path).await {
+                    Ok(item) => item,
+                    Err(err) => {
+                        slot_issues
+                            .entry(slot.to_owned())
+                            .or_insert_with(|| format!("memory_member:{}", err.reason()));
+                        continue;
+                    }
                 };
                 // Expanded result must be the exact advertised slot.
                 if item["Id"].as_str() != path.rsplit('/').next() {
+                    slot_issues
+                        .entry(slot.to_owned())
+                        .or_insert_with(|| "memory_id_mismatch".into());
                     continue;
                 }
                 item
@@ -214,16 +404,43 @@ pub async fn collect(target: &Target, inflight: &Semaphore, floors: &Floors) -> 
     }
     for id in duplicate {
         members.remove(&id);
+        slot_issues.insert(id, "duplicate_memory_slot".into());
+        if !round_reasons.iter().any(|r| r == "duplicate_memory_slot") {
+            round_reasons.push("duplicate_memory_slot".into());
+        }
     }
     if members.is_empty() {
+        round_reasons.push("no_memory_members".into());
+        for i in 0..8 {
+            slot_issues
+                .entry(format!("GPU_{i}"))
+                .or_insert_with(|| "missing_memory_slot".into());
+        }
+        out.missing_slots = slot_issues;
+        out.reasons = round_reasons;
+        warn_incomplete(name, 0, 0, &reader, &out);
         return out;
     }
 
-    let processors = reader.read(PROCESSORS).await;
+    let processors = match reader.read(PROCESSORS).await {
+        Ok(doc) => Some(doc),
+        Err(err) => {
+            round_reasons.push(format!("processors_collection:{}", err.reason()));
+            for id in members.keys() {
+                slot_issues
+                    .entry(id.clone())
+                    .or_insert_with(|| format!("processors_collection:{}", err.reason()));
+            }
+            None
+        }
+    };
     let mut details = BTreeMap::new();
     let mut repeated = BTreeSet::new();
     let mut advertised = BTreeSet::new();
     if let Some(doc) = &processors {
+        if !complete_processor_collection(doc) {
+            round_reasons.push("processors_collection_incomplete".into());
+        }
         for m in doc["Members"].as_array().into_iter().flatten().take(16) {
             let Some(id) = m["@odata.id"]
                 .as_str()
@@ -235,12 +452,33 @@ pub async fn collect(target: &Target, inflight: &Semaphore, floors: &Floors) -> 
             };
             if !advertised.insert(id) {
                 repeated.insert(id);
+                slot_issues.insert(id.to_owned(), "duplicate_processor_slot".into());
             }
+        }
+        if !repeated.is_empty() {
+            round_reasons.push("duplicate_processor_slot".into());
         }
         for id in advertised.iter().filter(|id| !repeated.contains(*id)) {
             let path = format!("{PROCESSORS}/{id}");
-            if let Some(processor) = reader.read(&path).await.filter(|v| v["Id"] == *id) {
-                details.insert((*id).to_owned(), (path, processor));
+            match reader.read(&path).await {
+                Ok(processor) if processor["Id"] == *id => {
+                    if processor["Status"]["State"].as_str().is_none() {
+                        slot_issues
+                            .entry((*id).to_owned())
+                            .or_insert_with(|| "missing_status_state".into());
+                    }
+                    details.insert((*id).to_owned(), (path, processor));
+                }
+                Ok(_) => {
+                    slot_issues
+                        .entry((*id).to_owned())
+                        .or_insert_with(|| "processor_id_mismatch".into());
+                }
+                Err(err) => {
+                    slot_issues
+                        .entry((*id).to_owned())
+                        .or_insert_with(|| format!("processor:{}", err.reason()));
+                }
             }
         }
     }
@@ -261,13 +499,25 @@ pub async fn collect(target: &Target, inflight: &Semaphore, floors: &Floors) -> 
     let raw = reader
         .read(REPORT)
         .await
+        .ok()
         .map(|doc| report_counters(&doc, metrics::epoch()))
         .unwrap_or_default();
     for (id, gpu) in &mut members {
+        if gpu.pending.is_none() || gpu.failed.is_none() {
+            slot_issues
+                .entry(id.clone())
+                .or_insert_with(|| "missing_remapping_flags".into());
+        }
         let Some((path, processor)) = details.get(id) else {
+            slot_issues
+                .entry(id.clone())
+                .or_insert_with(|| "missing_processor_detail".into());
             continue;
         };
         let Some(gpu_id) = identity(processor, id) else {
+            slot_issues
+                .entry(id.clone())
+                .or_insert_with(|| "missing_identity".into());
             continue;
         };
         gpu.identity = Some(gpu_id.clone());
@@ -284,19 +534,31 @@ pub async fn collect(target: &Target, inflight: &Semaphore, floors: &Floors) -> 
             }
         }
         if gpu.counters.iter().any(Option::is_none) {
-            if let Some(doc) = reader
+            match reader
                 .read(&format!("{MEMORY}/{id}_DRAM_0/MemoryMetrics"))
                 .await
             {
-                let fresh = direct_counters(&doc, metrics::epoch());
-                // Keep one coherent source per GPU when the direct read is
-                // complete; otherwise replace only missing measurements.
-                if fresh.iter().all(Option::is_some) {
-                    gpu.counters = fresh;
-                } else {
-                    for (have, value) in gpu.counters.iter_mut().zip(fresh) {
-                        *have = have.or(value);
+                Ok(doc) => {
+                    let fresh = direct_counters(&doc, metrics::epoch());
+                    // Keep one coherent source per GPU when the direct read is
+                    // complete; otherwise replace only missing measurements.
+                    if fresh.iter().all(Option::is_some) {
+                        gpu.counters = fresh;
+                    } else {
+                        for (have, value) in gpu.counters.iter_mut().zip(fresh) {
+                            *have = have.or(value);
+                        }
                     }
+                    if gpu.counters.iter().any(Option::is_none) {
+                        slot_issues
+                            .entry(id.clone())
+                            .or_insert_with(|| "missing_memory_counters".into());
+                    }
+                }
+                Err(err) => {
+                    slot_issues
+                        .entry(id.clone())
+                        .or_insert_with(|| format!("memory_metrics:{}", err.reason()));
                 }
             }
         }
@@ -306,19 +568,57 @@ pub async fn collect(target: &Target, inflight: &Semaphore, floors: &Floors) -> 
             .and_then(Value::as_str)
             == Some(expected.as_str())
         {
-            gpu.marker = reader.read(&expected).await.as_ref().and_then(reset_marker);
+            gpu.marker = reader
+                .read(&expected)
+                .await
+                .ok()
+                .as_ref()
+                .and_then(reset_marker);
         }
     }
+    if members.len() < 8 || advertised.len() < 8 {
+        for i in 0..8 {
+            let slot = format!("GPU_{i}");
+            if !members.contains_key(&slot) {
+                slot_issues
+                    .entry(slot)
+                    .or_insert_with(|| "missing_memory_slot".into());
+            } else if !advertised.contains(slot.as_str()) {
+                slot_issues
+                    .entry(slot)
+                    .or_insert_with(|| "missing_processor_slot".into());
+            }
+        }
+    }
+    if reader.stopped && round_reasons.is_empty() && slot_issues.is_empty() {
+        round_reasons.push("reader_stopped".into());
+    }
+    let all_status_present = details
+        .values()
+        .all(|(_, p)| p["Status"]["State"].as_str().is_some());
+    let all_gpu_data_present = members.values().all(|g| {
+        g.pending.is_some()
+            && g.failed.is_some()
+            && g.identity.is_some()
+            && g.counters.iter().all(Option::is_some)
+    });
     out.complete = complete_members(&memory, 8)
         && members.len() == 8
         && advertised.len() == 8
         && repeated.is_empty()
         && members.keys().eq(details.keys())
+        && all_status_present
+        && all_gpu_data_present
         && !reader.stopped
         && processors
             .as_ref()
             .is_some_and(complete_processor_collection);
     out.gpus = members;
+    out.missing_slots = slot_issues;
+    out.reasons = round_reasons;
+    if !out.complete {
+        warn_incomplete(name, out.gpus.len(), details.len(), &reader, &out);
+    }
     out
 }
 
@@ -412,9 +712,10 @@ mod tests {
         let mut t = Target::mock(&format!("http://{addr}/"));
         t.gpu_memory_state = true;
         let inflight = Semaphore::new(4);
-        let round = collect(&t, &inflight, &Floors::new()).await;
+        let round = collect("bmc", &t, &inflight, &Floors::new()).await;
         assert!(round.complete);
-        assert_eq!(seen.lock().unwrap().len(), usize::from(LIMIT));
+        assert_eq!(seen.lock().unwrap().len(), 35);
+        assert!(seen.lock().unwrap().len() <= usize::from(LIMIT));
         assert!(!seen
             .lock()
             .unwrap()
@@ -432,8 +733,10 @@ mod tests {
         assert_eq!(round.gpus["GPU_0"].counters[3].unwrap().value, 4.0);
         *t.gpu_memory_snapshot.lock().await = Some(crate::gpu_memory::Snapshot {
             observed_at: metrics::epoch(),
+            complete: round.complete,
             state: vec![],
             inventory: round.inventory,
+            ..Default::default()
         });
         seen.lock().unwrap().clear();
         let _ = super::super::collect("bmc", &t, &inflight).await;
@@ -442,6 +745,272 @@ mod tests {
         assert!(!seen
             .iter()
             .any(|s| s == REPORT || s.starts_with(PROCESSORS) || s.starts_with(MEMORY)));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn retries_transient_5xx_and_timeout_once_and_bounds_persistent_failure() {
+        use axum::{
+            extract::{OriginalUri, State},
+            http::StatusCode,
+            response::IntoResponse,
+            routing::get,
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            Transient503,
+            TransientTimeout,
+            Persistent503,
+            Forbidden,
+        }
+
+        struct MockState {
+            mode: Mode,
+            gpu4_hits: AtomicUsize,
+            seen: Mutex<Vec<String>>,
+        }
+
+        async fn fixture(
+            State(state): State<Arc<MockState>>,
+            OriginalUri(uri): OriginalUri,
+        ) -> impl IntoResponse {
+            let path = uri.path();
+            state.seen.lock().unwrap().push(path.to_owned());
+            if path == format!("{PROCESSORS}/GPU_4") {
+                let hit = state.gpu4_hits.fetch_add(1, Ordering::SeqCst);
+                match state.mode {
+                    Mode::Transient503 if hit == 0 => {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Mode::TransientTimeout if hit == 0 => {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        return StatusCode::OK.into_response();
+                    }
+                    Mode::Persistent503 => {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Mode::Forbidden => {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    _ => {}
+                }
+            }
+            let body = if path == MEMORY {
+                json!({"Members":(0..8).map(|i| json!({
+                    "Id": format!("GPU_{i}_DRAM_0"),
+                    "Oem": {"Nvidia": {"RowRemappingPending": false, "RowRemappingFailed": false}}
+                })).collect::<Vec<_>>()})
+            } else if path == PROCESSORS {
+                json!({"Members":(0..8).map(|i| json!({"@odata.id": format!("{PROCESSORS}/GPU_{i}")})).collect::<Vec<_>>(),"Members@odata.count":8})
+            } else if path == REPORT {
+                json!({"MetricValues": []})
+            } else if path.starts_with(MEMORY) && path.ends_with("/MemoryMetrics") {
+                json!({"LifeTime":{"CorrectableECCErrorCount":1,"UncorrectableECCErrorCount":2},"Oem":{"Nvidia":{"RowRemapping":{"CorrectableRowRemappingCount":3,"UncorrectableRowRemappingCount":4}}}})
+            } else if path.starts_with(PROCESSORS) && path.ends_with("/ProcessorResetMetrics") {
+                json!({"ResetCount": 1})
+            } else if let Some(id) = path
+                .strip_prefix(PROCESSORS)
+                .and_then(|p| p.strip_prefix('/'))
+                .and_then(gpu_slot)
+            {
+                json!({"Id":id,"UUID":format!("uuid-{id}"),"SerialNumber":format!("serial-{id}"),"Status":{"State":"Enabled"},"MemorySummary":{"TotalMemorySizeMiB":288000},"Oem":{"Nvidia":{"ProcessorResetMetrics":{"@odata.id":format!("{PROCESSORS}/{id}/Oem/Nvidia/ProcessorResetMetrics")}}}})
+            } else {
+                json!({})
+            };
+            Json(body).into_response()
+        }
+
+        let fast_cfg = Config {
+            deadline: Duration::from_secs(5),
+            request_timeout: Duration::from_millis(50),
+            retry_delay: Duration::from_millis(5),
+            limit: LIMIT,
+        };
+
+        for mode in [Mode::Transient503, Mode::TransientTimeout] {
+            let state = Arc::new(MockState {
+                mode,
+                gpu4_hits: AtomicUsize::new(0),
+                seen: Mutex::new(Vec::new()),
+            });
+            let router = Router::new()
+                .fallback(get(fixture))
+                .with_state(state.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let t = Target::mock(&format!("http://{addr}/"));
+            let round =
+                collect_with_config("B300-01", &t, &Semaphore::new(4), &Floors::new(), fast_cfg)
+                    .await;
+            assert!(round.complete);
+            assert!(round.missing_slots.is_empty());
+            assert_eq!(state.gpu4_hits.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                round
+                    .inventory
+                    .iter()
+                    .filter(|m| m.name() == "redfish_gpu_online")
+                    .count(),
+                8
+            );
+            assert!(round
+                .inventory
+                .iter()
+                .any(|m| m.name() == "redfish_gpu_online_count"));
+            task.abort();
+        }
+
+        // Persistent 503 retries at most once, leaves the other 7 cards online, and omits aggregates.
+        let state = Arc::new(MockState {
+            mode: Mode::Persistent503,
+            gpu4_hits: AtomicUsize::new(0),
+            seen: Mutex::new(Vec::new()),
+        });
+        let router = Router::new()
+            .fallback(get(fixture))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let t = Target::mock(&format!("http://{addr}/"));
+        let round =
+            collect_with_config("B300-01", &t, &Semaphore::new(4), &Floors::new(), fast_cfg).await;
+        assert!(!round.complete);
+        assert_eq!(state.gpu4_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            round.missing_slots.get("GPU_4").map(String::as_str),
+            Some("processor:http_503")
+        );
+        assert_eq!(
+            round
+                .inventory
+                .iter()
+                .filter(|m| m.name() == "redfish_gpu_online")
+                .count(),
+            7
+        );
+        assert!(round
+            .inventory
+            .iter()
+            .all(|m| m.name() != "redfish_gpu_online_count"));
+        task.abort();
+
+        // HTTP 403 must never retry and must stop the round + enter target backoff.
+        let state = Arc::new(MockState {
+            mode: Mode::Forbidden,
+            gpu4_hits: AtomicUsize::new(0),
+            seen: Mutex::new(Vec::new()),
+        });
+        let router = Router::new()
+            .fallback(get(fixture))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let t = Target::mock(&format!("http://{addr}/"));
+        let round =
+            collect_with_config("B300-01", &t, &Semaphore::new(4), &Floors::new(), fast_cfg).await;
+        assert!(!round.complete);
+        assert_eq!(state.gpu4_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            round.missing_slots.get("GPU_4").map(String::as_str),
+            Some("processor:http_403")
+        );
+        assert_eq!(t.blocked().await, Some(true));
+        task.abort();
+
+        // Retry never exceeds remaining request quota.
+        let state = Arc::new(MockState {
+            mode: Mode::Persistent503,
+            gpu4_hits: AtomicUsize::new(0),
+            seen: Mutex::new(Vec::new()),
+        });
+        let router = Router::new()
+            .fallback(get(fixture))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let t = Target::mock(&format!("http://{addr}/"));
+        let quota_cfg = Config {
+            limit: 7, // 1 MEMORY + 1 PROCESSORS + 5 GPU details (GPU_0..GPU_4), no room for GPU_4 retry
+            ..fast_cfg
+        };
+        let round =
+            collect_with_config("B300-01", &t, &Semaphore::new(4), &Floors::new(), quota_cfg).await;
+        assert!(!round.complete);
+        assert_eq!(state.seen.lock().unwrap().len(), 7);
+        assert_eq!(state.gpu4_hits.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_missing_gpu_memory_snapshot_marks_gpu_group_failed() {
+        use axum::{extract::OriginalUri, routing::get, Json, Router};
+        let router = Router::new().fallback(get(|OriginalUri(uri): OriginalUri| async move {
+            let body = match uri.path() {
+                "/redfish/v1/Systems/System_0" => {
+                    json!({"PowerState":"On","Status":{"HealthRollup":"OK"}})
+                }
+                "/redfish/v1/TelemetryService/MetricReports/HGX_PlatformEnvironmentMetrics_0" => {
+                    json!({"MetricValues":[{"MetricProperty":"/HGX_GPU_0_TEMP_0","MetricValue":"51"}]})
+                }
+                _ => json!({"Members":[]}),
+            };
+            Json(body)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut t = Target::mock(&format!("http://{addr}/"));
+        t.gpu_memory_state = true;
+        let inflight = Semaphore::new(4);
+
+        // Missing snapshot -> group="gpu" must fail even though GPU temp report succeeded.
+        let rendered = metrics::render(
+            "B300-01",
+            super::super::collect("B300-01", &t, &inflight).await,
+            0.1,
+        );
+        assert!(rendered.contains("redfish_group_success{target=\"B300-01\",group=\"gpu\"} 0\n"));
+
+        // Incomplete snapshot -> group="gpu" must still report 0 even with redfish_gpu_count=8.
+        let mut partial_inv = Vec::new();
+        metrics::gpu_slots(&mut partial_inv, 8);
+        *t.gpu_memory_snapshot.lock().await = Some(crate::gpu_memory::Snapshot {
+            observed_at: metrics::epoch(),
+            complete: false,
+            inventory: partial_inv.clone(),
+            ..Default::default()
+        });
+        let rendered = metrics::render(
+            "B300-01",
+            super::super::collect("B300-01", &t, &inflight).await,
+            0.1,
+        );
+        assert!(rendered.contains("redfish_gpu_count{target=\"B300-01\"} 8\n"));
+        assert!(rendered.contains("redfish_group_success{target=\"B300-01\",group=\"gpu\"} 0\n"));
+
+        // Complete fresh snapshot -> group="gpu" reports 1.
+        *t.gpu_memory_snapshot.lock().await = Some(crate::gpu_memory::Snapshot {
+            observed_at: metrics::epoch(),
+            complete: true,
+            inventory: partial_inv,
+            ..Default::default()
+        });
+        let rendered = metrics::render(
+            "B300-01",
+            super::super::collect("B300-01", &t, &inflight).await,
+            0.1,
+        );
+        assert!(rendered.contains("redfish_group_success{target=\"B300-01\",group=\"gpu\"} 1\n"));
         task.abort();
     }
 }

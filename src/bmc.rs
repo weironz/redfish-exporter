@@ -931,14 +931,24 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
     }
     if target.gpu_memory_state {
         // Use the coordinated read for both the hardware and alert paths.
-        if let Some(snapshot) = target
+        match target
             .gpu_memory_snapshot
             .lock()
             .await
             .as_ref()
             .filter(|s| s.fresh(metrics::epoch()))
         {
-            out.samples.extend(snapshot.inventory.iter().cloned());
+            Some(snapshot) => {
+                out.samples.extend(snapshot.inventory.iter().cloned());
+                if !snapshot.complete {
+                    out.failed_groups.insert("gpu");
+                    out.errors = out.errors.saturating_add(1);
+                }
+            }
+            None => {
+                out.failed_groups.insert("gpu");
+                out.errors = out.errors.saturating_add(1);
+            }
         }
     } else {
         if let Some(v) = out

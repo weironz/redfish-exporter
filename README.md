@@ -63,6 +63,7 @@ Environment variables:
 | --- | --- | --- |
 | `REDFISH_EXPORTER_TARGETS_FILE` | `/run/secrets/redfish-targets.json` | IDC-private target and credential file |
 | `REDFISH_EXPORTER_BIND` | `127.0.0.1:19626` | Loopback-only HTTP listener |
+| `REDFISH_EXPORTER_MAX_INFLIGHT` | `4` | Global concurrent Redfish GET limit (`1..=64`; per-BMC requests remain strictly serial) |
 
 Endpoints: `/healthz` and `/metrics?target=B300-01`. Unknown targets return 404; overlapping scrapes of the same target return 503. The [vmagent example](examples/vmagent-scrape.example.yaml) uses a 180-second interval and 150-second timeout. It is a canary template, not an automatically loaded NeoStor configuration. Production enrollment requires NeoStor's Redfish monitoring template and dashboard/alert query adaptation.
 
