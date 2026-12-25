@@ -39,7 +39,7 @@ jobs:
           test "$ACTUAL" = "redfish-exporter v$VERSION ($SOURCE_SHA)"
           printf '%s\n' "$ACTUAL"
       - name: Export checked image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         run: |
           set -euo pipefail
           mkdir image-artifact
@@ -47,7 +47,7 @@ jobs:
           docker image inspect redfish-exporter:ci > image-artifact/image-inspect.json
           (cd image-artifact && sha256sum redfish-exporter.tar image-inspect.json > SHA256SUMS)
       - name: Keep image for separately authorized publication
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: redfish-exporter-image-${{ github.sha }}

@@ -11,10 +11,20 @@ on:
         required: true
         type: string
       dry_run:
-        description: "Build and verify assets only; never create or modify a Release"
+        description: "Build and verify assets only; never create or modify a Release or push images"
         required: false
         default: false
         type: boolean
+      push_images:
+        description: "Push verified linux/amd64 image to Docker Hub and ACR (ignored when dry_run is true)"
+        required: false
+        default: true
+        type: boolean
+      acr_namespace:
+        description: "Optional ACR namespace (only needed if ACR_URL secret contains only the registry host)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -129,15 +139,69 @@ jobs:
             dist/redfish-exporter-${{ inputs.tag }}-linux-x86_64
             dist/SHA256SUMS
 
+      - name: Push verified image to Docker Hub
+        if: ${{ inputs.dry_run == false && inputs.push_images == true }}
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]] || { echo "::error::Missing DOCKERHUB_USERNAME or DOCKERHUB_TOKEN secret"; exit 1; }
+          REPO="${DOCKERHUB_USERNAME}/redfish-exporter"
+          IMAGE="${REPO}:${TAG}"
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+          trap 'docker logout || true' EXIT
+          docker tag redfish-exporter:ci "$IMAGE"
+          docker push "$IMAGE"
+          DIGEST=$(docker image inspect "$IMAGE" --format '{{ range .RepoDigests }}{{ println . }}{{ end }}' | grep -F "${REPO}@" | head -n 1 || true)
+          echo "Published Docker Hub image: ${DIGEST:-$IMAGE}"
+
+      - name: Push verified image to ACR
+        if: ${{ inputs.dry_run == false && inputs.push_images == true }}
+        env:
+          ACR_URL: ${{ secrets.ACR_URL }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+          ACR_NAMESPACE: ${{ inputs.acr_namespace }}
+        run: |
+          set -euo pipefail
+          [[ -n "$ACR_URL" && -n "$ACR_USERNAME" && -n "$ACR_PASSWORD" ]] || { echo "::error::Missing ACR_URL, ACR_USERNAME, or ACR_PASSWORD secret"; exit 1; }
+          CLEAN_URL="${ACR_URL#https://}"
+          CLEAN_URL="${CLEAN_URL#http://}"
+          CLEAN_URL="${CLEAN_URL%/}"
+          ACR_REGISTRY="${CLEAN_URL%%/*}"
+          REST="${CLEAN_URL#"$ACR_REGISTRY"}"
+          REST="${REST#/}"
+          if [[ -z "$REST" ]]; then
+            [[ -n "$ACR_NAMESPACE" ]] || { echo "::error::ACR_URL has no namespace path; include '<registry>/<namespace>' in ACR_URL or pass the acr_namespace input"; exit 1; }
+            ACR_REPO="${ACR_REGISTRY}/${ACR_NAMESPACE%/}/redfish-exporter"
+          elif [[ "$REST" != */* ]]; then
+            ACR_REPO="${ACR_REGISTRY}/${REST}/redfish-exporter"
+          else
+            ACR_REPO="${ACR_REGISTRY}/${REST}"
+          fi
+          IMAGE="${ACR_REPO}:${TAG}"
+          printf '%s' "$ACR_PASSWORD" | docker login "$ACR_REGISTRY" --username "$ACR_USERNAME" --password-stdin
+          trap 'docker logout "$ACR_REGISTRY" || true' EXIT
+          docker tag redfish-exporter:ci "$IMAGE"
+          docker push "$IMAGE"
+          DIGEST=$(docker image inspect "$IMAGE" --format '{{ range .RepoDigests }}{{ println . }}{{ end }}' | grep -F "${ACR_REPO}@" | head -n 1 || true)
+          echo "Published ACR image: ${DIGEST:-$IMAGE}"
+
       - name: Create or update GitHub Release
         if: ${{ inputs.dry_run == false }}
         env:
           GH_TOKEN: ${{ github.token }}
+          PUSH_IMAGES: ${{ inputs.push_images }}
         run: |
           set -euo pipefail
           cd dist
           BIN="redfish-exporter-$TAG-linux-x86_64"
           ARCHIVE="$BIN.tar.gz"
+          IMAGE_NOTE="Container image publishing was skipped (push_images=false)."
+          if [[ "$PUSH_IMAGES" == "true" ]]; then
+            IMAGE_NOTE="Container image ($TAG, linux/amd64) pushed to the configured Docker Hub and ACR registries."
+          fi
           printf '%s\n' \
             "Linux x86_64 binary for $TAG." \
             "" \
@@ -149,7 +213,7 @@ jobs:
             "$BIN binary, and SHA256SUMS. Verify with: sha256sum -c SHA256SUMS" \
             "" \
             "Quality gate: CI workflow reused by release run $GITHUB_RUN_ID." \
-            "This release publishes a binary only; no image tag or deployment changed." \
+            "$IMAGE_NOTE Production deployment remains separate and manual." \
             > notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ARCHIVE" "$BIN" SHA256SUMS --clobber
