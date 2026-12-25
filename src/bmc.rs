@@ -1816,7 +1816,11 @@ mod tests {
         assert!(!result.failed_groups.contains("gpu"));
         let rendered = metrics::render("B200-01", result, 0.1);
         assert!(rendered.contains("redfish_power_on{target=\"B200-01\"} 0\n"));
-        assert!(paths.lock().expect("paths").iter().all(|p| !p.contains("HGX")));
+        assert!(paths
+            .lock()
+            .expect("paths")
+            .iter()
+            .all(|p| !p.contains("HGX")));
         task.abort();
     }
 }
