@@ -10,6 +10,18 @@ pub struct Metric {
     source_ms: Option<u64>,
 }
 
+impl Metric {
+    pub(crate) fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub(crate) fn gpu_label(&self) -> Option<&str> {
+        self.labels
+            .iter()
+            .find_map(|(k, v)| (*k == "gpu").then_some(v.as_str()))
+    }
+}
+
 pub(crate) fn add(
     out: &mut Vec<Metric>,
     name: &'static str,
@@ -886,18 +898,16 @@ pub fn gpu_slots(out: &mut Vec<Metric>, count: usize) {
 }
 
 pub fn gpu_details(out: &mut Vec<Metric>, details: &[(&str, Value)], expected: usize) {
-    if details.len() != expected
-        || details
-            .iter()
-            .any(|(_, gpu)| gpu["Status"]["State"].as_str().is_none())
-    {
-        return;
-    }
+    let mut observed = 0;
     let mut online = 0;
     let mut online_capacity_mib = Some(0.0);
     for (reference, gpu) in details {
+        let Some(state) = gpu["Status"]["State"].as_str() else {
+            continue;
+        };
         let id = reference.rsplit('/').next().unwrap_or_default().to_owned();
-        let enabled = gpu["Status"]["State"] == "Enabled";
+        let enabled = state == "Enabled";
+        observed += 1;
         online += usize::from(enabled);
         add(
             out,
@@ -910,6 +920,9 @@ pub fn gpu_details(out: &mut Vec<Metric>, details: &[(&str, Value)], expected: u
                 .zip(number(&gpu["MemorySummary"]["TotalMemorySizeMiB"]))
                 .map(|(total, mib)| total + mib);
         }
+    }
+    if details.len() != expected || observed != expected {
+        return;
     }
     add(out, "redfish_gpu_online_count", vec![], online as f64);
     if let Some(mib) = online_capacity_mib {
@@ -1328,6 +1341,69 @@ mod tests {
             8,
         );
         assert!(out.iter().all(|m| m.name != "redfish_gpu_online_count"));
+        assert!(out
+            .iter()
+            .all(|m| m.name != "redfish_gpu_memory_total_bytes"));
+        assert_eq!(
+            out.iter()
+                .filter(|m| m.name == "redfish_gpu_online")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn incomplete_gpu_details_emit_observed_cards_without_aggregates() {
+        let mut partial = vec![];
+        let seven: Vec<_> = (0..8)
+            .filter(|&i| i != 4)
+            .map(|i| {
+                (
+                    format!("/redfish/v1/Systems/HGX_Baseboard_0/Processors/GPU_{i}"),
+                    json!({
+                        "Status": {"State": if i == 2 { "Disabled" } else { "Enabled" }},
+                        "MemorySummary": {"TotalMemorySizeMiB": 288000}
+                    }),
+                )
+            })
+            .collect();
+        let seven_refs: Vec<_> = seven.iter().map(|(p, v)| (p.as_str(), v.clone())).collect();
+        gpu_details(&mut partial, &seven_refs, 8);
+        assert!(partial.iter().all(|m| m.name != "redfish_gpu_online_count"));
+        assert!(partial
+            .iter()
+            .all(|m| m.name != "redfish_gpu_memory_total_bytes"));
+        let online: BTreeMap<_, _> = partial
+            .iter()
+            .filter(|m| m.name == "redfish_gpu_online")
+            .map(|m| (m.gpu_label().unwrap().to_owned(), m.value))
+            .collect();
+        assert_eq!(online.len(), 7);
+        assert!(!online.contains_key("GPU_4"));
+        assert_eq!(online["GPU_0"], 1.0);
+        assert_eq!(online["GPU_2"], 0.0);
+
+        let mut missing_state = vec![];
+        let mut eight = seven;
+        eight.push((
+            "/redfish/v1/Systems/HGX_Baseboard_0/Processors/GPU_4".into(),
+            json!({"Status": {}, "MemorySummary": {"TotalMemorySizeMiB": 288000}}),
+        ));
+        let eight_refs: Vec<_> = eight.iter().map(|(p, v)| (p.as_str(), v.clone())).collect();
+        gpu_details(&mut missing_state, &eight_refs, 8);
+        assert!(missing_state
+            .iter()
+            .all(|m| m.name != "redfish_gpu_online_count"));
+        assert!(missing_state
+            .iter()
+            .all(|m| m.name != "redfish_gpu_memory_total_bytes"));
+        assert_eq!(
+            missing_state
+                .iter()
+                .filter(|m| m.name == "redfish_gpu_online")
+                .count(),
+            7
+        );
     }
 
     #[test]

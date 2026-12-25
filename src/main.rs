@@ -22,6 +22,23 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+const DEFAULT_MAX_INFLIGHT: usize = 4;
+const MIN_MAX_INFLIGHT: usize = 1;
+const MAX_MAX_INFLIGHT: usize = 64;
+
+fn parse_max_inflight(raw: Option<&str>) -> Result<usize> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_MAX_INFLIGHT);
+    };
+    let value = raw
+        .parse::<usize>()
+        .context("invalid REDFISH_EXPORTER_MAX_INFLIGHT")?;
+    if !(MIN_MAX_INFLIGHT..=MAX_MAX_INFLIGHT).contains(&value) {
+        bail!("REDFISH_EXPORTER_MAX_INFLIGHT must be {MIN_MAX_INFLIGHT}..={MAX_MAX_INFLIGHT}");
+    }
+    Ok(value)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TargetsFile {
@@ -311,7 +328,8 @@ fn start_gpu_memory(app: &App) -> Result<()> {
                     *target.gpu_memory_snapshot.lock().await = None;
                     continue;
                 };
-                let round = bmc::gpu_memory::collect(&target, &inflight, &floors).await;
+                let round = bmc::gpu_memory::collect(&name, &target, &inflight, &floors).await;
+                let round_complete = round.complete;
                 let now = metrics::epoch();
                 let t = Arc::clone(&tracker);
                 let host = name.clone();
@@ -321,14 +339,22 @@ fn start_gpu_memory(app: &App) -> Result<()> {
                         .apply(&host, &address, round, now)
                 })
                 .await;
-                let new = match result {
-                    Ok(Ok(snapshot)) => Some(snapshot),
+                let mut slot = target.gpu_memory_snapshot.lock().await;
+                *slot = match result {
+                    Ok(Ok(snapshot)) => {
+                        if round_complete && !snapshot.complete {
+                            tracing::warn!(
+                                target = name,
+                                "GPU memory round became incomplete during baseline update"
+                            );
+                        }
+                        Some(snapshot.merge_incomplete(slot.as_ref(), now))
+                    }
                     _ => {
                         tracing::warn!(target = name, "GPU memory snapshot persistence failed");
                         None
                     }
                 };
-                *target.gpu_memory_snapshot.lock().await = new;
             }
         });
     }
@@ -359,15 +385,25 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| "false".into())
         .parse::<bool>()
         .context("invalid REDFISH_EXPORTER_B300_DRIVE_WEAR")?;
+    let max_inflight = match std::env::var("REDFISH_EXPORTER_MAX_INFLIGHT") {
+        Ok(raw) => parse_max_inflight(Some(&raw))?,
+        Err(std::env::VarError::NotPresent) => DEFAULT_MAX_INFLIGHT,
+        Err(err) => return Err(err).context("invalid REDFISH_EXPORTER_MAX_INFLIGHT"),
+    };
     let slow_interval = if enable_b300_drive_wear { 7200 } else { 1800 };
     let app = App {
         targets: Arc::new(load_targets(Path::new(&path), enable_b300_drive_wear)?),
-        inflight: Arc::new(Semaphore::new(4)),
+        inflight: Arc::new(Semaphore::new(max_inflight)),
         slow_inflight: Arc::new(Semaphore::new(1)),
         slow_interval: Duration::from_secs(slow_interval),
     };
     start_gpu_memory(&app)?;
-    tracing::info!(targets = app.targets.len(), %bind, "read-only Redfish exporter starting");
+    tracing::info!(
+        targets = app.targets.len(),
+        %bind,
+        max_inflight,
+        "read-only Redfish exporter starting"
+    );
     let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(
         listener,
@@ -461,8 +497,10 @@ mod tests {
         );
         let snapshot = |observed_at| gpu_memory::Snapshot {
             observed_at,
+            complete: true,
             state: vec![],
             inventory: vec![],
+            ..Default::default()
         };
         *t.gpu_memory_snapshot.lock().await = Some(snapshot(metrics::epoch()));
         let response = tokio::time::timeout(
@@ -515,5 +553,19 @@ mod tests {
         let mut wrong = check();
         wrong.target = "cpu-b".into();
         assert!(!binding_check(State(app), Json(wrong)).await.0);
+    }
+
+    #[test]
+    fn max_inflight_env_defaults_and_enforces_bounds() {
+        assert_eq!(parse_max_inflight(None).unwrap(), 4);
+        assert_eq!(parse_max_inflight(Some("1")).unwrap(), 1);
+        assert_eq!(parse_max_inflight(Some("12")).unwrap(), 12);
+        assert_eq!(parse_max_inflight(Some("64")).unwrap(), 64);
+        for invalid in ["", "0", "65", "-1", "abc"] {
+            assert!(
+                parse_max_inflight(Some(invalid)).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
     }
 }
