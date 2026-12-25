@@ -315,6 +315,16 @@ async fn collect_with_config(
     floors: &Floors,
     config: Config,
 ) -> Round {
+    if target.is_powered_off() {
+        tracing::debug!(
+            target = name,
+            "skipping GPU memory round while host PowerState is Off"
+        );
+        return Round {
+            reasons: vec!["host_powered_off".into()],
+            ..Round::default()
+        };
+    }
     let mut reader = Reader {
         target,
         inflight,
@@ -1011,6 +1021,30 @@ mod tests {
             0.1,
         );
         assert!(rendered.contains("redfish_group_success{target=\"B300-01\",group=\"gpu\"} 1\n"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn powered_off_target_skips_gpu_memory_requests() {
+        use axum::{Json, Router};
+        use std::sync::Arc;
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let router = Router::new().fallback(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Json(json!({}))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let target = Target::mock(&format!("http://{addr}/"));
+        target.set_powered_off(true);
+        let round = collect("B200-01", &target, &Semaphore::new(4), &Floors::default()).await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(round.reasons, vec!["host_powered_off"]);
         task.abort();
     }
 }

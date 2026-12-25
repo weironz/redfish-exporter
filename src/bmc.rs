@@ -116,6 +116,7 @@ pub struct Target {
     pub slow_due: Mutex<Option<Instant>>,
     sensors: Mutex<sensors::Cache>,
     cpu_members: Mutex<cpu_members::Cache>,
+    powered_off: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug)]
@@ -220,7 +221,17 @@ impl Target {
             slow_due: Mutex::new(None),
             sensors: Mutex::new(sensors::Cache::default()),
             cpu_members: Mutex::new(cpu_members::Cache::default()),
+            powered_off: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    pub fn is_powered_off(&self) -> bool {
+        self.powered_off.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_powered_off(&self, off: bool) {
+        self.powered_off
+            .store(off, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -809,6 +820,10 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
         target.profile.device_type(),
     );
     metrics::system(&mut out.samples, &system);
+    let powered_off = system["PowerState"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("Off"));
+    target.set_powered_off(powered_off);
 
     if !b300_thermal_groups {
         collect_cpu(name, target, inflight, &mut out, &system).await;
@@ -912,46 +927,51 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
     {
         metrics::pcie(&mut out.samples, &v);
     }
-    if let Some(v) = out
-        .fetch(name, target, inflight, "/redfish/v1/Chassis/HGX_Chassis_0")
-        .await
-    {
-        metrics::gpu_board(&mut out.samples, &v);
-    }
-    if let Some(v) = out
-        .fetch(
-            name,
-            target,
-            inflight,
-            "/redfish/v1/Chassis/HGX_Chassis_0/EnvironmentMetrics",
-        )
-        .await
-    {
-        metrics::board_power(&mut out.samples, &v);
-    }
-    if target.gpu_memory_state {
-        // Use the coordinated read for both the hardware and alert paths.
-        match target
-            .gpu_memory_snapshot
-            .lock()
+    if powered_off {
+        tracing::debug!(
+            target = name,
+            "skipping HGX/GPU Redfish reads while host PowerState is Off"
+        );
+    } else {
+        if let Some(v) = out
+            .fetch(name, target, inflight, "/redfish/v1/Chassis/HGX_Chassis_0")
             .await
-            .as_ref()
-            .filter(|s| s.fresh(metrics::epoch()))
         {
-            Some(snapshot) => {
-                out.samples.extend(snapshot.inventory.iter().cloned());
-                if !snapshot.complete {
+            metrics::gpu_board(&mut out.samples, &v);
+        }
+        if let Some(v) = out
+            .fetch(
+                name,
+                target,
+                inflight,
+                "/redfish/v1/Chassis/HGX_Chassis_0/EnvironmentMetrics",
+            )
+            .await
+        {
+            metrics::board_power(&mut out.samples, &v);
+        }
+        if target.gpu_memory_state {
+            // Use the coordinated read for both the hardware and alert paths.
+            match target
+                .gpu_memory_snapshot
+                .lock()
+                .await
+                .as_ref()
+                .filter(|s| s.fresh(metrics::epoch()))
+            {
+                Some(snapshot) => {
+                    out.samples.extend(snapshot.inventory.iter().cloned());
+                    if !snapshot.complete {
+                        out.failed_groups.insert("gpu");
+                        out.errors = out.errors.saturating_add(1);
+                    }
+                }
+                None => {
                     out.failed_groups.insert("gpu");
                     out.errors = out.errors.saturating_add(1);
                 }
             }
-            None => {
-                out.failed_groups.insert("gpu");
-                out.errors = out.errors.saturating_add(1);
-            }
-        }
-    } else {
-        if let Some(v) = out
+        } else if let Some(v) = out
             .fetch(
                 name,
                 target,
@@ -977,29 +997,29 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
             }
             metrics::gpu_details(&mut out.samples, &gpu_details, gpu_refs.len());
         }
-    }
-    if let Some(v) = out
-        .fetch(
-            name,
-            target,
-            inflight,
-            "/redfish/v1/TelemetryService/MetricReports/HGX_PlatformEnvironmentMetrics_0",
-        )
-        .await
-    {
-        metrics::gpu_environment(&mut out.samples, &v);
-    }
-    if !target.gpu_memory_state {
         if let Some(v) = out
             .fetch(
                 name,
                 target,
                 inflight,
-                "/redfish/v1/TelemetryService/MetricReports/HGX_MemoryMetrics_0",
+                "/redfish/v1/TelemetryService/MetricReports/HGX_PlatformEnvironmentMetrics_0",
             )
             .await
         {
-            metrics::gpu_memory(&mut out.samples, &v);
+            metrics::gpu_environment(&mut out.samples, &v);
+        }
+        if !target.gpu_memory_state {
+            if let Some(v) = out
+                .fetch(
+                    name,
+                    target,
+                    inflight,
+                    "/redfish/v1/TelemetryService/MetricReports/HGX_MemoryMetrics_0",
+                )
+                .await
+            {
+                metrics::gpu_memory(&mut out.samples, &v);
+            }
         }
     }
     if let Some(v) = out
@@ -1755,5 +1775,48 @@ mod tests {
                 .iter()
                 .all(|p| !p.contains("$expand") && !p.contains("HGX")));
         }
+    }
+
+    #[tokio::test]
+    async fn b300_powered_off_skips_hgx_fetches_without_errors() {
+        let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = paths.clone();
+        let app = Router::new().fallback(move |req: axum::extract::Request| {
+            let seen = seen.clone();
+            async move {
+                let path = req.uri().path().to_owned();
+                seen.lock().expect("paths").push(path.clone());
+                let body = match path.as_str() {
+                    "/redfish/v1/Systems/System_0" => {
+                        json!({"PowerState": "Off", "Status": {"Health": "OK"}})
+                    }
+                    "/redfish/v1/Systems/System_0/Storage" => {
+                        json!({"Members": [], "Members@odata.count": 0})
+                    }
+                    "/redfish/v1/Systems/System_0/SimpleStorage" => {
+                        json!({"Members": [], "Members@odata.count": 0})
+                    }
+                    "/redfish/v1/Chassis/BMC_0/Thermal" => {
+                        json!({"Temperatures": [], "Fans": []})
+                    }
+                    "/redfish/v1/Chassis/BMC_0/Power" => json!({"PowerSupplies": []}),
+                    _ => json!({"Members": [], "Members@odata.count": 0}),
+                };
+                Json(body).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut target = Target::mock(&format!("http://{addr}/"));
+        target.gpu_memory_state = true;
+        let result = collect("B200-01", &target, &Semaphore::new(4)).await;
+        assert!(result.up);
+        assert!(target.is_powered_off());
+        assert!(!result.failed_groups.contains("gpu"));
+        let rendered = metrics::render("B200-01", result, 0.1);
+        assert!(rendered.contains("redfish_power_on{target=\"B200-01\"} 0\n"));
+        assert!(paths.lock().expect("paths").iter().all(|p| !p.contains("HGX")));
+        task.abort();
     }
 }
