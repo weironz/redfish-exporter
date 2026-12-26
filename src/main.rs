@@ -181,6 +181,7 @@ async fn scrape(State(app): State<App>, Query(q): Query<HashMap<String, String>>
     if target.slow_drive_wear
         && result.up
         && !result.blocked
+        && !result.powered_off
         && !result.failed_groups.contains("drives")
     {
         tokio::spawn(refresh_drive_wear(
@@ -260,7 +261,26 @@ async fn gpu_memory_metrics(
         .into_response()
 }
 
-fn start_gpu_memory(app: &App) -> Result<()> {
+const MIN_GPU_MEMORY_DEADLINE_SECS: u64 = 30;
+const MAX_GPU_MEMORY_DEADLINE_SECS: u64 = 240;
+
+fn parse_gpu_memory_deadline(raw: Option<&str>, interval_secs: u64) -> Result<Duration> {
+    let secs = match raw {
+        Some(raw) => raw
+            .parse::<u64>()
+            .context("invalid REDFISH_EXPORTER_GPU_MEMORY_DEADLINE_SECS")?,
+        None => bmc::gpu_memory::DEFAULT_ROUND_DEADLINE_SECS,
+    };
+    let upper = MAX_GPU_MEMORY_DEADLINE_SECS.min(interval_secs.saturating_sub(60));
+    if !(MIN_GPU_MEMORY_DEADLINE_SECS..=upper).contains(&secs) {
+        bail!(
+            "REDFISH_EXPORTER_GPU_MEMORY_DEADLINE_SECS must be {MIN_GPU_MEMORY_DEADLINE_SECS}..={upper}"
+        );
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+fn start_gpu_memory(app: &App, max_inflight: usize) -> Result<()> {
     let mut opted_in: Vec<_> = app
         .targets
         .iter()
@@ -290,10 +310,16 @@ fn start_gpu_memory(app: &App) -> Result<()> {
     if !(300..=480).contains(&interval) {
         bail!("GPU memory polling interval must be 300..=480 seconds");
     }
+    let deadline = match std::env::var("REDFISH_EXPORTER_GPU_MEMORY_DEADLINE_SECS") {
+        Ok(raw) => parse_gpu_memory_deadline(Some(&raw), interval)?,
+        Err(std::env::VarError::NotPresent) => parse_gpu_memory_deadline(None, interval)?,
+        Err(err) => return Err(err).context("invalid REDFISH_EXPORTER_GPU_MEMORY_DEADLINE_SECS"),
+    };
     let tracker = Arc::new(Mutex::new(gpu_memory::Tracker::load(path.into())?));
     // One schedule per target. Stagger all devices; cap concurrent background
-    // rounds and reuse the ordinary per-GET admission and BMC mutex.
-    let admission = Arc::new(Semaphore::new(2));
+    // rounds at half of max_inflight (min 2) so baseline scrapes always keep
+    // headroom while large fleets avoid starvation.
+    let admission = Arc::new(Semaphore::new((max_inflight / 2).max(2)));
     let count = opted_in.len() as u64;
     for (i, (name, target)) in opted_in.into_iter().enumerate() {
         let name = name.clone();
@@ -310,7 +336,7 @@ fn start_gpu_memory(app: &App) -> Result<()> {
             loop {
                 ticker.tick().await;
                 // Do not pile up overdue rounds under load.
-                let Ok(permit) = time::timeout(Duration::from_secs(10), admission.acquire()).await
+                let Ok(permit) = time::timeout(Duration::from_secs(30), admission.acquire()).await
                 else {
                     continue;
                 };
@@ -328,7 +354,10 @@ fn start_gpu_memory(app: &App) -> Result<()> {
                     *target.gpu_memory_snapshot.lock().await = None;
                     continue;
                 };
-                let round = bmc::gpu_memory::collect(&name, &target, &inflight, &floors).await;
+                let round = bmc::gpu_memory::collect_with_deadline(
+                    &name, &target, &inflight, &floors, deadline,
+                )
+                .await;
                 let round_complete = round.complete;
                 let now = metrics::epoch();
                 let t = Arc::clone(&tracker);
@@ -397,7 +426,7 @@ async fn main() -> Result<()> {
         slow_inflight: Arc::new(Semaphore::new(1)),
         slow_interval: Duration::from_secs(slow_interval),
     };
-    start_gpu_memory(&app)?;
+    start_gpu_memory(&app, max_inflight)?;
     tracing::info!(
         targets = app.targets.len(),
         %bind,
@@ -564,6 +593,28 @@ mod tests {
         for invalid in ["", "0", "65", "-1", "abc"] {
             assert!(
                 parse_max_inflight(Some(invalid)).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_memory_deadline_env_defaults_and_enforces_bounds() {
+        assert_eq!(
+            parse_gpu_memory_deadline(None, 300).unwrap(),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            parse_gpu_memory_deadline(Some("30"), 300).unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_gpu_memory_deadline(Some("240"), 300).unwrap(),
+            Duration::from_secs(240)
+        );
+        for invalid in ["", "0", "29", "241", "abc"] {
+            assert!(
+                parse_gpu_memory_deadline(Some(invalid), 300).is_err(),
                 "expected error for {invalid:?}"
             );
         }

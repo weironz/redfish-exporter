@@ -1036,8 +1036,13 @@ pub fn render(target: &str, mut result: Collection, duration: f64) -> String {
             .iter()
             .any(|(key, value)| *key == "group" && value == "drive_wear")
     });
-    for id in ["health", "compute", "drives", "network", "power", "gpu"]
+    for id in ["health", "compute", "drives", "network", "power"]
         .into_iter()
+        .chain(
+            ["gpu"]
+                .into_iter()
+                .filter(|_| b300_thermal_groups && !result.powered_off),
+        )
         .chain(
             ["thermal", "fan_details"]
                 .into_iter()
@@ -1274,6 +1279,7 @@ mod tests {
     fn group_failure_is_independent_and_missing_groups_are_not_successful() {
         let mut result = Collection::failed();
         result.up = true;
+        result.b300_thermal_groups = true;
         result.failed_groups.insert("drives");
         system(&mut result.samples, &json!({"Status":{"Health":"OK"}}));
         drive(&mut result.samples, &json!({"Status":{"Health":"OK"}}));
@@ -1284,6 +1290,27 @@ mod tests {
         assert!(!text.contains(
             "redfish_group_last_success_timestamp_seconds{target=\"fixture\",group=\"drives\"}"
         ));
+
+        // Non-GPU CPU profiles must not emit a failing group="gpu" metric.
+        let mut cpu = Collection::failed();
+        cpu.up = true;
+        cpu.b300_thermal_groups = false;
+        system(&mut cpu.samples, &json!({"Status":{"Health":"OK"}}));
+        let cpu_text = render("cpu-fixture", cpu, 1.);
+        assert!(!cpu_text.contains("group=\"gpu\""));
+
+        // Powered-off GPU servers intentionally skip HGX reads and must not emit group="gpu" 0.
+        let mut off = Collection::failed();
+        off.up = true;
+        off.b300_thermal_groups = true;
+        off.powered_off = true;
+        system(
+            &mut off.samples,
+            &json!({"PowerState":"Off","Status":{"Health":"OK"}}),
+        );
+        let off_text = render("b200-off", off, 1.);
+        assert!(off_text.contains("redfish_power_on{target=\"b200-off\"} 0\n"));
+        assert!(!off_text.contains("group=\"gpu\""));
     }
     #[test]
     fn slow_snapshot_has_original_timestamps_and_never_replays_baseline_inventory() {

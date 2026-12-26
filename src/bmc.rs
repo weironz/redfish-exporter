@@ -17,6 +17,9 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 const BACKOFF_BASE: u64 = 180;
 const BACKOFF_MAX: u64 = 1800;
 const MAX_REQUESTS_PER_SCRAPE: usize = 96;
+const POWER_UNKNOWN: u8 = 0;
+const POWER_ON: u8 = 1;
+const POWER_OFF: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 enum Profile {
@@ -116,7 +119,7 @@ pub struct Target {
     pub slow_due: Mutex<Option<Instant>>,
     sensors: Mutex<sensors::Cache>,
     cpu_members: Mutex<cpu_members::Cache>,
-    powered_off: std::sync::atomic::AtomicBool,
+    power_state: std::sync::atomic::AtomicU8,
 }
 
 #[derive(Debug)]
@@ -221,17 +224,32 @@ impl Target {
             slow_due: Mutex::new(None),
             sensors: Mutex::new(sensors::Cache::default()),
             cpu_members: Mutex::new(cpu_members::Cache::default()),
-            powered_off: std::sync::atomic::AtomicBool::new(false),
+            power_state: std::sync::atomic::AtomicU8::new(POWER_UNKNOWN),
         })
     }
 
     pub fn is_powered_off(&self) -> bool {
-        self.powered_off.load(std::sync::atomic::Ordering::Relaxed)
+        self.power_state.load(std::sync::atomic::Ordering::Relaxed) == POWER_OFF
+    }
+
+    pub fn power_state_known(&self) -> bool {
+        self.power_state.load(std::sync::atomic::Ordering::Relaxed) != POWER_UNKNOWN
     }
 
     pub fn set_powered_off(&self, off: bool) {
-        self.powered_off
-            .store(off, std::sync::atomic::Ordering::Relaxed);
+        self.power_state.store(
+            if off { POWER_OFF } else { POWER_ON },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub fn clear_power_state(&self) {
+        self.power_state
+            .store(POWER_UNKNOWN, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn system_path(&self) -> &'static str {
+        self.profile.system_path()
     }
 
     #[cfg(test)]
@@ -271,38 +289,44 @@ impl Target {
             return Err(FetchError::Transport);
         }
         let url = self.base.join(path).map_err(|_| FetchError::Transport)?;
+        // Wait for local concurrency admission outside the per-BMC request timeout so
+        // queueing behind other targets never falsely trips this BMC's timeout breaker.
         let _permit = inflight
             .acquire()
             .await
             .map_err(|_| FetchError::Transport)?;
-        let response = self
-            .client
-            .get(url)
-            .timeout(timeout)
-            .basic_auth(&self.username, Some(&self.password))
-            .header(reqwest::header::CONNECTION, "close")
-            .send()
-            .await
-            .map_err(classify_request)?;
-        if !response.status().is_success() {
-            return Err(FetchError::Http(response.status().as_u16()));
-        }
-        if response
-            .content_length()
-            .is_some_and(|n| n > MAX_BODY as u64)
-        {
-            return Err(FetchError::TooLarge);
-        }
-        let mut body = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(classify_request)?;
-            if body.len().saturating_add(chunk.len()) > MAX_BODY {
+        tokio::time::timeout(timeout, async {
+            let response = self
+                .client
+                .get(url)
+                .timeout(timeout)
+                .basic_auth(&self.username, Some(&self.password))
+                .header(reqwest::header::CONNECTION, "close")
+                .send()
+                .await
+                .map_err(classify_request)?;
+            if !response.status().is_success() {
+                return Err(FetchError::Http(response.status().as_u16()));
+            }
+            if response
+                .content_length()
+                .is_some_and(|n| n > MAX_BODY as u64)
+            {
                 return Err(FetchError::TooLarge);
             }
-            body.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&body).map_err(|_| FetchError::InvalidJson)
+            let mut body = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(classify_request)?;
+                if body.len().saturating_add(chunk.len()) > MAX_BODY {
+                    return Err(FetchError::TooLarge);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            serde_json::from_slice(&body).map_err(|_| FetchError::InvalidJson)
+        })
+        .await
+        .unwrap_or(Err(FetchError::Timeout))
     }
 
     async fn blocked(&self) -> Option<bool> {
@@ -403,7 +427,7 @@ const B300_FANS: &str = "/redfish/v1/Chassis/BMC_0/ThermalSubsystem/Fans";
 pub async fn collect_drive_wear(name: &str, target: &Target) -> Collection {
     let mut out = Collection::failed();
     out.errors = 0;
-    if !target.slow_drive_wear || target.blocked().await.is_some() {
+    if !target.slow_drive_wear || target.is_powered_off() || target.blocked().await.is_some() {
         return out;
     }
     let read = |path: String| async move {
@@ -489,6 +513,7 @@ pub struct Collection {
     pub failed_groups: std::collections::BTreeSet<&'static str>,
     pub b300_thermal_groups: bool,
     pub cpu_chassis_input: bool,
+    pub powered_off: bool,
 }
 
 impl Collection {
@@ -503,6 +528,7 @@ impl Collection {
             failed_groups: Default::default(),
             b300_thermal_groups: false,
             cpu_chassis_input: false,
+            powered_off: false,
         }
     }
 
@@ -760,6 +786,11 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
         Profile::TyanB8037 | Profile::Asrockrack1u12e
     );
     if let Some(forbidden) = target.blocked().await {
+        let mut failed_groups: std::collections::BTreeSet<&'static str> =
+            ["health", "compute", "drives", "network", "power"].into();
+        if b300_thermal_groups {
+            failed_groups.insert("gpu");
+        }
         return Collection {
             samples: Vec::new(),
             up: forbidden,
@@ -767,9 +798,10 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
             errors: 1,
             requests: 0,
             budget_exhausted: false,
-            failed_groups: ["health", "compute", "drives", "network", "power", "gpu"].into(),
+            failed_groups,
             b300_thermal_groups,
             cpu_chassis_input,
+            powered_off: false,
         };
     }
     let mut out = Collection {
@@ -782,31 +814,34 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
         failed_groups: Default::default(),
         b300_thermal_groups,
         cpu_chassis_input,
+        powered_off: false,
     };
-    let probe = tokio::time::timeout(
-        Duration::from_secs(10),
-        target.get(target.profile.system_path(), inflight),
-    )
-    .await;
+    let probe = target
+        .get_with_timeout(
+            target.profile.system_path(),
+            inflight,
+            Duration::from_secs(10),
+        )
+        .await;
     let system = match probe {
-        Ok(Ok(value)) => value,
-        Ok(Err(FetchError::Http(403))) => {
+        Ok(value) => value,
+        Err(FetchError::Http(403)) => {
             target.note_forbidden().await;
             out.up = true;
             out.blocked = true;
             out.errors = 1;
             return out;
         }
-        Err(_) | Ok(Err(FetchError::Timeout)) => {
+        Err(FetchError::Timeout) => {
             target.note_timeout().await;
             out.errors = 1;
             return out;
         }
-        Ok(Err(FetchError::Http(_))) => {
+        Err(FetchError::Http(_)) => {
             out.errors = 1;
             return out;
         }
-        Ok(Err(_)) => {
+        Err(_) => {
             out.errors = 1;
             return out;
         }
@@ -824,6 +859,7 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
         .as_str()
         .is_some_and(|s| s.eq_ignore_ascii_case("Off"));
     target.set_powered_off(powered_off);
+    out.powered_off = powered_off;
 
     if !b300_thermal_groups {
         collect_cpu(name, target, inflight, &mut out, &system).await;
@@ -1769,6 +1805,7 @@ mod tests {
                 assert!(!output.contains("group=\"chassis_input\""));
             }
             assert!(!output.contains("redfish_psu_"));
+            assert!(!output.contains("group=\"gpu\""));
             assert_eq!(output.contains("redfish_fan_rpm"), has_sensors);
             let paths = paths.lock().expect("paths");
             assert!(paths
@@ -1812,10 +1849,12 @@ mod tests {
         target.gpu_memory_state = true;
         let result = collect("B200-01", &target, &Semaphore::new(4)).await;
         assert!(result.up);
+        assert!(result.powered_off);
         assert!(target.is_powered_off());
         assert!(!result.failed_groups.contains("gpu"));
         let rendered = metrics::render("B200-01", result, 0.1);
         assert!(rendered.contains("redfish_power_on{target=\"B200-01\"} 0\n"));
+        assert!(!rendered.contains("group=\"gpu\""));
         assert!(paths
             .lock()
             .expect("paths")

@@ -14,8 +14,9 @@ const PROCESSORS: &str = "/redfish/v1/Systems/HGX_Baseboard_0/Processors";
 const MEMORY: &str = "/redfish/v1/Systems/HGX_Baseboard_0/Memory";
 const REPORT: &str = "/redfish/v1/TelemetryService/MetricReports/HGX_MemoryMetrics_0";
 const LIMIT: u8 = 43;
-const ROUND_DEADLINE: Duration = Duration::from_secs(60);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+pub const DEFAULT_ROUND_DEADLINE_SECS: u64 = 180;
+const ROUND_DEADLINE: Duration = Duration::from_secs(DEFAULT_ROUND_DEADLINE_SECS);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const RETRY_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy)]
@@ -304,8 +305,64 @@ fn warn_incomplete(
     );
 }
 
+async fn probe_power_state(
+    target: &Target,
+    inflight: &Semaphore,
+    deadline: Instant,
+    request_timeout: Duration,
+) -> Result<bool, ReadError> {
+    let result = time::timeout_at(deadline, async {
+        let _guard = target.scrape_lock.lock().await;
+        if target.blocked().await.is_some() {
+            return None;
+        }
+        let value = target
+            .get_with_timeout(target.system_path(), inflight, request_timeout)
+            .await;
+        if matches!(value, Err(FetchError::Http(403))) {
+            target.note_forbidden().await;
+        }
+        Some(value)
+    })
+    .await;
+    match result {
+        Ok(Some(Ok(system))) => {
+            let off = system["PowerState"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("Off"));
+            target.set_powered_off(off);
+            Ok(off)
+        }
+        Ok(Some(Err(FetchError::Http(403)))) => Err(ReadError::Http(403)),
+        Ok(None) => Err(ReadError::Blocked),
+        Err(_) => Err(ReadError::DeadlineExceeded),
+        Ok(Some(Err(err))) => Err(ReadError::from_fetch(err)),
+    }
+}
+
+#[cfg(test)]
 pub async fn collect(name: &str, target: &Target, inflight: &Semaphore, floors: &Floors) -> Round {
     collect_with_config(name, target, inflight, floors, DEFAULT_CONFIG).await
+}
+
+pub async fn collect_with_deadline(
+    name: &str,
+    target: &Target,
+    inflight: &Semaphore,
+    floors: &Floors,
+    deadline: Duration,
+) -> Round {
+    collect_with_config(
+        name,
+        target,
+        inflight,
+        floors,
+        Config {
+            deadline,
+            ..DEFAULT_CONFIG
+        },
+    )
+    .await
 }
 
 async fn collect_with_config(
@@ -325,10 +382,11 @@ async fn collect_with_config(
             ..Round::default()
         };
     }
+    let deadline = Instant::now() + config.deadline;
     let mut reader = Reader {
         target,
         inflight,
-        deadline: Instant::now() + config.deadline,
+        deadline,
         request_timeout: config.request_timeout,
         retry_delay: config.retry_delay,
         limit: config.limit,
@@ -338,9 +396,43 @@ async fn collect_with_config(
     let mut out = Round::default();
     let mut slot_issues = BTreeMap::new();
     let mut round_reasons = Vec::new();
+    if !target.power_state_known() {
+        match probe_power_state(target, inflight, deadline, config.request_timeout).await {
+            Ok(true) => {
+                tracing::debug!(
+                    target = name,
+                    "skipping GPU memory round after probing host PowerState=Off"
+                );
+                return Round {
+                    reasons: vec!["host_powered_off".into()],
+                    ..Round::default()
+                };
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if matches!(
+                    err,
+                    ReadError::Http(403) | ReadError::Blocked | ReadError::DeadlineExceeded
+                ) {
+                    reader.stopped = true;
+                }
+                round_reasons.push(format!("power_probe:{}", err.reason()));
+                for i in 0..8 {
+                    slot_issues.insert(format!("GPU_{i}"), format!("power_probe:{}", err.reason()));
+                }
+                out.missing_slots = slot_issues;
+                out.reasons = round_reasons;
+                warn_incomplete(name, 0, 0, &reader, &out);
+                return out;
+            }
+        }
+    }
     let memory = match reader.read(&format!("{MEMORY}?$expand=*($levels=1)")).await {
         Ok(value) => value,
         Err(err) => {
+            if err.retryable() {
+                target.clear_power_state();
+            }
             round_reasons.push(format!("memory_collection:{}", err.reason()));
             for i in 0..8 {
                 slot_issues.insert(
@@ -721,6 +813,7 @@ mod tests {
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let mut t = Target::mock(&format!("http://{addr}/"));
         t.gpu_memory_state = true;
+        t.set_powered_off(false);
         let inflight = Semaphore::new(4);
         let round = collect("bmc", &t, &inflight, &Floors::new()).await;
         assert!(round.complete);
@@ -949,6 +1042,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let t = Target::mock(&format!("http://{addr}/"));
+        t.set_powered_off(false);
         let quota_cfg = Config {
             limit: 7, // 1 MEMORY + 1 PROCESSORS + 5 GPU details (GPU_0..GPU_4), no room for GPU_4 retry
             ..fast_cfg
@@ -1045,6 +1139,108 @@ mod tests {
         let round = collect("B200-01", &target, &Semaphore::new(4), &Floors::default()).await;
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(round.reasons, vec!["host_powered_off"]);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_power_state_probes_system_before_hgx_and_skips_when_off() {
+        use axum::{extract::OriginalUri, routing::get, Json, Router};
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let router = Router::new().fallback(get(move |OriginalUri(uri): OriginalUri| {
+            let log = log.clone();
+            async move {
+                let path = uri.path().to_owned();
+                log.lock().unwrap().push(path.clone());
+                if path == "/redfish/v1/Systems/System_0" {
+                    return Json(json!({"PowerState": "Off", "Status": {"Health": "OK"}}));
+                }
+                panic!("unexpected HGX/non-system request while host is Off: {path}");
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let target = Target::mock(&format!("http://{addr}/"));
+        assert!(!target.power_state_known());
+
+        // First round probes System_0 once, records PowerState=Off, and never touches HGX.
+        let round = collect("B200-01", &target, &Semaphore::new(4), &Floors::default()).await;
+        assert!(target.is_powered_off());
+        assert_eq!(round.reasons, vec!["host_powered_off"]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/redfish/v1/Systems/System_0".to_owned()]
+        );
+
+        // Subsequent round skips immediately with zero HTTP requests.
+        let round2 = collect("B200-01", &target, &Semaphore::new(4), &Floors::default()).await;
+        assert_eq!(round2.reasons, vec!["host_powered_off"]);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn memory_timeout_clears_power_state_and_reprobes_next_round() {
+        use axum::{
+            extract::OriginalUri, http::StatusCode, response::IntoResponse, routing::get, Json,
+            Router,
+        };
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let router = Router::new().fallback(get(move |OriginalUri(uri): OriginalUri| {
+            let log = log.clone();
+            async move {
+                let path = uri.path().to_owned();
+                log.lock().unwrap().push(path.clone());
+                if path == "/redfish/v1/Systems/System_0" {
+                    return Json(json!({"PowerState": "Off"})).into_response();
+                }
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let target = Target::mock(&format!("http://{addr}/"));
+        target.set_powered_off(false);
+        let cfg = Config {
+            deadline: Duration::from_secs(2),
+            request_timeout: Duration::from_millis(50),
+            retry_delay: Duration::from_millis(5),
+            limit: LIMIT,
+        };
+
+        // First round fails on MEMORY (503) and clears cached power state.
+        let round1 = collect_with_config(
+            "B200-05",
+            &target,
+            &Semaphore::new(4),
+            &Floors::default(),
+            cfg,
+        )
+        .await;
+        assert!(!round1.complete);
+        assert!(!target.power_state_known());
+
+        // Second round re-probes System_0, discovers PowerState=Off, and skips HGX.
+        seen.lock().unwrap().clear();
+        let round2 = collect_with_config(
+            "B200-05",
+            &target,
+            &Semaphore::new(4),
+            &Floors::default(),
+            cfg,
+        )
+        .await;
+        assert!(target.is_powered_off());
+        assert_eq!(round2.reasons, vec!["host_powered_off"]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/redfish/v1/Systems/System_0".to_owned()]
+        );
         task.abort();
     }
 }
