@@ -1036,8 +1036,10 @@ pub fn render(target: &str, mut result: Collection, duration: f64) -> String {
             .iter()
             .any(|(key, value)| *key == "group" && value == "drive_wear")
     });
-    for id in ["health", "compute", "drives", "network", "power"]
+    let skip_host_powered_groups = b300_thermal_groups && result.powered_off;
+    for id in ["health", "compute", "network", "power"]
         .into_iter()
+        .chain(["drives"].into_iter().filter(|_| !skip_host_powered_groups))
         .chain(
             ["gpu"]
                 .into_iter()
@@ -1048,7 +1050,7 @@ pub fn render(target: &str, mut result: Collection, duration: f64) -> String {
                 .into_iter()
                 .filter(|_| b300_thermal_groups),
         )
-        .chain(chassis_input.then_some("chassis_input"))
+        .chain((chassis_input && !skip_host_powered_groups).then_some("chassis_input"))
         .filter(|_| baseline)
     {
         let successful = result.up
@@ -1311,6 +1313,8 @@ mod tests {
         let off_text = render("b200-off", off, 1.);
         assert!(off_text.contains("redfish_power_on{target=\"b200-off\"} 0\n"));
         assert!(!off_text.contains("group=\"gpu\""));
+        assert!(!off_text.contains("group=\"drives\""));
+        assert!(!off_text.contains("group=\"chassis_input\""));
     }
     #[test]
     fn slow_snapshot_has_original_timestamps_and_never_replays_baseline_inventory() {

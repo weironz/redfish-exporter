@@ -890,27 +890,29 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
     {
         metrics::memory(&mut out.samples, &v);
     }
-    if let Some(storage) = out
-        .fetch(
-            name,
-            target,
-            inflight,
-            "/redfish/v1/Systems/System_0/Storage?$expand=*($levels=1)",
-        )
-        .await
-    {
-        if let Some(simple) = out
+    if !powered_off {
+        if let Some(storage) = out
             .fetch(
                 name,
                 target,
                 inflight,
-                "/redfish/v1/Systems/System_0/SimpleStorage?$expand=*($levels=1)",
+                "/redfish/v1/Systems/System_0/Storage?$expand=*($levels=1)",
             )
             .await
         {
-            if !metrics::b300_nvme_inventory(&mut out.samples, &storage, &simple) {
-                out.failed_groups.insert("drives");
-                out.errors = out.errors.saturating_add(1);
+            if let Some(simple) = out
+                .fetch(
+                    name,
+                    target,
+                    inflight,
+                    "/redfish/v1/Systems/System_0/SimpleStorage?$expand=*($levels=1)",
+                )
+                .await
+            {
+                if !metrics::b300_nvme_inventory(&mut out.samples, &storage, &simple) {
+                    out.failed_groups.insert("drives");
+                    out.errors = out.errors.saturating_add(1);
+                }
             }
         }
     }
@@ -952,21 +954,23 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
             metrics::fan_count(&mut out.samples, fans.len());
         }
     }
-    if let Some(v) = out
-        .fetch(
-            name,
-            target,
-            inflight,
-            "/redfish/v1/Chassis/BMC_0/PCIeDevices",
-        )
-        .await
-    {
-        metrics::pcie(&mut out.samples, &v);
+    if !powered_off {
+        if let Some(v) = out
+            .fetch(
+                name,
+                target,
+                inflight,
+                "/redfish/v1/Chassis/BMC_0/PCIeDevices",
+            )
+            .await
+        {
+            metrics::pcie(&mut out.samples, &v);
+        }
     }
     if powered_off {
         tracing::debug!(
             target = name,
-            "skipping HGX/GPU Redfish reads while host PowerState is Off"
+            "skipping host-powered Storage/PCIe/HGX/Power Redfish reads while host PowerState is Off"
         );
     } else {
         if let Some(v) = out
@@ -1034,11 +1038,13 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
             metrics::gpu_details(&mut out.samples, &gpu_details, gpu_refs.len());
         }
         if let Some(v) = out
-            .fetch(
+            .fetch_group(
                 name,
                 target,
                 inflight,
                 "/redfish/v1/TelemetryService/MetricReports/HGX_PlatformEnvironmentMetrics_0",
+                "gpu",
+                true,
             )
             .await
         {
@@ -1046,30 +1052,32 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
         }
         if !target.gpu_memory_state {
             if let Some(v) = out
-                .fetch(
+                .fetch_group(
                     name,
                     target,
                     inflight,
                     "/redfish/v1/TelemetryService/MetricReports/HGX_MemoryMetrics_0",
+                    "gpu",
+                    true,
                 )
                 .await
             {
                 metrics::gpu_memory(&mut out.samples, &v);
             }
         }
-    }
-    if let Some(v) = out
-        .fetch_group(
-            name,
-            target,
-            inflight,
-            "/redfish/v1/Chassis/BMC_0/Power",
-            "chassis_input",
-            true,
-        )
-        .await
-    {
-        metrics::b300_chassis_input_power(&mut out.samples, &v);
+        if let Some(v) = out
+            .fetch_group(
+                name,
+                target,
+                inflight,
+                "/redfish/v1/Chassis/BMC_0/Power",
+                "chassis_input",
+                true,
+            )
+            .await
+        {
+            metrics::b300_chassis_input_power(&mut out.samples, &v);
+        }
     }
     out
 }
@@ -1850,16 +1858,77 @@ mod tests {
         let result = collect("B200-01", &target, &Semaphore::new(4)).await;
         assert!(result.up);
         assert!(result.powered_off);
+        assert_eq!(result.errors, 0);
         assert!(target.is_powered_off());
         assert!(!result.failed_groups.contains("gpu"));
+        assert!(!result.failed_groups.contains("drives"));
         let rendered = metrics::render("B200-01", result, 0.1);
         assert!(rendered.contains("redfish_power_on{target=\"B200-01\"} 0\n"));
+        assert!(rendered.contains("redfish_scrape_complete{target=\"B200-01\"} 1\n"));
         assert!(!rendered.contains("group=\"gpu\""));
+        assert!(!rendered.contains("group=\"drives\""));
+        assert!(!rendered.contains("group=\"chassis_input\""));
         assert!(paths
             .lock()
             .expect("paths")
             .iter()
-            .all(|p| !p.contains("HGX")));
+            .all(|p| !p.contains("HGX")
+                && !p.contains("Storage")
+                && !p.contains("PCIeDevices")
+                && !p.ends_with("/Power")));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn b200_missing_telemetry_report_404_keeps_gpu_group_healthy() {
+        let app = Router::new().fallback(move |req: axum::extract::Request| async move {
+            let path = req.uri().path().to_owned();
+            if path.contains("MetricReports/") {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let body = match path.as_str() {
+                "/redfish/v1/Systems/System_0" => {
+                    json!({"PowerState": "On", "Status": {"Health": "OK"}})
+                }
+                "/redfish/v1/Systems/System_0/Storage" => json!({
+                    "Members@odata.count": 1,
+                    "Members": [{"@odata.id": "/redfish/v1/Systems/System_0/Storage/StorageUnit_A", "StorageControllers": [{"SerialNumber": "NVME-A", "SupportedDeviceProtocols": ["NVMe"]}]}]
+                }),
+                "/redfish/v1/Systems/System_0/SimpleStorage" => json!({
+                    "Members@odata.count": 1,
+                    "Members": [{"Links": {"Storage": {"@odata.id": "/redfish/v1/Systems/System_0/Storage/StorageUnit_A"}}, "Devices": [{"Name": "NVMe", "CapacityBytes": 100, "Status": {"Health": "OK", "State": "Enabled"}}]}]
+                }),
+                "/redfish/v1/Chassis/BMC_0/Thermal" => {
+                    json!({"Temperatures": [], "Fans": []})
+                }
+                "/redfish/v1/Chassis/BMC_0/Power" => json!({"PowerSupplies": []}),
+                "/redfish/v1/Chassis/HGX_Chassis_0/EnvironmentMetrics" => {
+                    json!({"PowerWatts": {"Reading": 2200.0}})
+                }
+                _ => json!({"Members": [], "Members@odata.count": 0}),
+            };
+            Json(body).into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut target = Target::mock(&format!("http://{addr}/"));
+        target.gpu_memory_state = true;
+        let mut inv = Vec::new();
+        metrics::gpu_slots(&mut inv, 8);
+        *target.gpu_memory_snapshot.lock().await = Some(crate::gpu_memory::Snapshot {
+            observed_at: metrics::epoch(),
+            complete: true,
+            inventory: inv,
+            ..Default::default()
+        });
+        let result = collect("B200-24", &target, &Semaphore::new(4)).await;
+        assert!(result.up);
+        assert_eq!(result.errors, 0);
+        assert!(!result.failed_groups.contains("gpu"));
+        let rendered = metrics::render("B200-24", result, 0.1);
+        assert!(rendered.contains("redfish_scrape_complete{target=\"B200-24\"} 1\n"));
+        assert!(rendered.contains("redfish_group_success{target=\"B200-24\",group=\"gpu\"} 1\n"));
         task.abort();
     }
 }

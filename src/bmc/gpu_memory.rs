@@ -175,8 +175,40 @@ impl Reader<'_> {
 }
 
 fn gpu_slot(id: &str) -> Option<&str> {
-    let slot = id.strip_prefix("GPU_")?;
-    (slot.len() == 1 && matches!(slot.as_bytes()[0], b'0'..=b'7')).then_some(id)
+    if let Some(slot) = id.strip_prefix("GPU_") {
+        if slot.len() == 1 && matches!(slot.as_bytes()[0], b'0'..=b'7') {
+            return Some(id);
+        }
+    }
+    if let Some(slot) = id.strip_prefix("GPU_SXM_") {
+        if slot.len() == 1 && matches!(slot.as_bytes()[0], b'1'..=b'8') {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn single_slot_family<'a>(slots: impl Iterator<Item = &'a str>) -> bool {
+    let mut sxm = None;
+    for slot in slots {
+        let is_sxm = slot.starts_with("GPU_SXM_");
+        match sxm {
+            None => sxm = Some(is_sxm),
+            Some(prev) if prev != is_sxm => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn expected_slots(members: &BTreeMap<String, Gpu>, advertised: &BTreeSet<&str>) -> [String; 8] {
+    let is_sxm = members.keys().any(|k| k.starts_with("GPU_SXM_"))
+        || advertised.iter().any(|k| k.starts_with("GPU_SXM_"));
+    if is_sxm {
+        std::array::from_fn(|i| format!("GPU_SXM_{}", i + 1))
+    } else {
+        std::array::from_fn(|i| format!("GPU_{i}"))
+    }
 }
 
 fn count(value: &Value) -> Option<f64> {
@@ -679,8 +711,7 @@ async fn collect_with_config(
         }
     }
     if members.len() < 8 || advertised.len() < 8 {
-        for i in 0..8 {
-            let slot = format!("GPU_{i}");
+        for slot in expected_slots(&members, &advertised) {
             if !members.contains_key(&slot) {
                 slot_issues
                     .entry(slot)
@@ -704,10 +735,17 @@ async fn collect_with_config(
             && g.identity.is_some()
             && g.counters.iter().all(Option::is_some)
     });
+    let same_slot_family = single_slot_family(
+        members
+            .keys()
+            .map(String::as_str)
+            .chain(advertised.iter().copied()),
+    );
     out.complete = complete_members(&memory, 8)
         && members.len() == 8
         && advertised.len() == 8
         && repeated.is_empty()
+        && same_slot_family
         && members.keys().eq(details.keys())
         && all_status_present
         && all_gpu_data_present
@@ -1241,6 +1279,78 @@ mod tests {
             *seen.lock().unwrap(),
             vec!["/redfish/v1/Systems/System_0".to_owned()]
         );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn b200_gpu_sxm_slots_complete_round_and_produce_online_count() {
+        use axum::{
+            extract::OriginalUri, http::StatusCode, response::IntoResponse, routing::get, Json,
+            Router,
+        };
+        let router = Router::new().fallback(get(|OriginalUri(uri): OriginalUri| async move {
+            let path = uri.path();
+            if path == "/redfish/v1/Systems/System_0" {
+                return Json(json!({"PowerState": "On"})).into_response();
+            }
+            if path == MEMORY {
+                return Json(json!({
+                    "Members": (1..=8).map(|i| json!({"@odata.id": format!("{MEMORY}/GPU_SXM_{i}_DRAM_0")})).collect::<Vec<_>>(),
+                    "Members@odata.count": 8
+                })).into_response();
+            }
+            if path == PROCESSORS {
+                let mut members = vec![json!({"@odata.id": format!("{PROCESSORS}/FPGA_0")})];
+                members.extend((1..=8).map(|i| json!({"@odata.id": format!("{PROCESSORS}/GPU_SXM_{i}")})));
+                return Json(json!({"Members": members, "Members@odata.count": 9})).into_response();
+            }
+            if path == REPORT {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            if path.starts_with(MEMORY) && path.ends_with("/MemoryMetrics") {
+                return Json(json!({
+                    "LifeTime": {"CorrectableECCErrorCount": 0, "UncorrectableECCErrorCount": 0},
+                    "Oem": {"Nvidia": {"RowRemapping": {"CorrectableRowRemappingCount": 0, "UncorrectableRowRemappingCount": 0}}}
+                })).into_response();
+            }
+            if path.starts_with(MEMORY) && path.ends_with("_DRAM_0") {
+                return Json(json!({
+                    "Id": path.rsplit('/').next(),
+                    "Oem": {"Nvidia": {"RowRemappingPending": false, "RowRemappingFailed": false}}
+                })).into_response();
+            }
+            if let Some(id) = path
+                .strip_prefix(PROCESSORS)
+                .and_then(|p| p.strip_prefix('/'))
+                .and_then(gpu_slot)
+            {
+                return Json(json!({
+                    "Id": id,
+                    "UUID": format!("uuid-{id}"),
+                    "SerialNumber": format!("serial-{id}"),
+                    "Status": {"State": "Enabled"},
+                    "MemorySummary": {"TotalMemorySizeMiB": 183359}
+                })).into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let target = Target::mock(&format!("http://{addr}/"));
+        let round = collect("B200-24", &target, &Semaphore::new(4), &Floors::new()).await;
+        assert!(
+            round.complete,
+            "reasons={:?} missing={:?}",
+            round.reasons, round.missing_slots
+        );
+        assert_eq!(round.gpus.len(), 8);
+        assert!(round.gpus.contains_key("GPU_SXM_1"));
+        assert!(round.gpus.contains_key("GPU_SXM_8"));
+        assert!(round
+            .inventory
+            .iter()
+            .any(|m| m.name() == "redfish_gpu_online_count"));
         task.abort();
     }
 }
