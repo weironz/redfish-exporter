@@ -250,18 +250,29 @@ pub fn b300_nvme_inventory(out: &mut Vec<Metric>, storage: &Value, simple: &Valu
             .then_some(members)
     }
 
+    fn is_nvme_controller(controller: &Value) -> bool {
+        let has_nvme = |key: &str| {
+            controller[key]
+                .as_array()
+                .is_some_and(|protocols| protocols.iter().any(|p| p == "NVMe"))
+        };
+        has_nvme("SupportedDeviceProtocols")
+            || has_nvme("SupportedControllerProtocols")
+            || controller["AssetTag"]
+                .as_str()
+                .is_some_and(|tag| tag.contains("NVMe"))
+    }
+
     let (Some(units), Some(simple_units)) = (complete_members(storage), complete_members(simple))
     else {
         return false;
     };
-    let mut simple_by_storage = BTreeMap::new();
+    let mut simple_by_storage: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
     for unit in simple_units {
         let Some(path) = unit["Links"]["Storage"]["@odata.id"].as_str() else {
             return false;
         };
-        if simple_by_storage.insert(path, unit).is_some() {
-            return false;
-        }
+        simple_by_storage.entry(path).or_default().push(unit);
     }
 
     let mut staged = Vec::new();
@@ -280,70 +291,94 @@ pub fn b300_nvme_inventory(out: &mut Vec<Metric>, storage: &Value, simple: &Valu
         };
         let nvme: Vec<_> = controllers
             .iter()
-            .filter(|controller| {
-                controller["SupportedDeviceProtocols"]
-                    .as_array()
-                    .is_some_and(|protocols| protocols.iter().any(|p| p == "NVMe"))
-            })
+            .filter(|controller| is_nvme_controller(controller))
             .collect();
         if nvme.is_empty() {
             continue;
         }
-        if nvme.len() != 1 {
+        let Some(linked_simples) = simple_by_storage.get(path) else {
+            return false;
+        };
+        if nvme.len() > 1 && linked_simples.len() < nvme.len() {
             return false;
         }
-        let Some(simple_unit) = simple_by_storage.get(path) else {
-            return false;
-        };
-        let Some(devices) = simple_unit["Devices"].as_array() else {
-            return false;
-        };
-        if devices.len() != 1 {
-            return false;
+        for controller in nvme {
+            let simple_unit = if linked_simples.len() == 1 {
+                linked_simples[0]
+            } else {
+                let Some(ctrl_name) = controller["Name"].as_str().filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                let matches: Vec<_> = linked_simples
+                    .iter()
+                    .copied()
+                    .filter(|s| s["Name"].as_str() == Some(ctrl_name))
+                    .collect();
+                if matches.len() != 1 {
+                    return false;
+                }
+                matches[0]
+            };
+            let Some(devices) = simple_unit["Devices"].as_array() else {
+                return false;
+            };
+            if devices.len() != 1 {
+                return false;
+            }
+            let device = &devices[0];
+            let Some(name) = device["Name"].as_str().filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            let serial = controller["SerialNumber"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.eq_ignore_ascii_case("N/A")
+                        && !s.eq_ignore_ascii_case("Not Available")
+                })
+                .or_else(|| controller["Name"].as_str().filter(|s| !s.is_empty()));
+            let Some(serial) = serial else {
+                return false;
+            };
+            let Some(capacity) =
+                number(&device["CapacityBytes"]).filter(|n| n.is_finite() && *n > 0.0)
+            else {
+                return false;
+            };
+            if device["Status"]["Health"].as_str().is_none() {
+                return false;
+            }
+            let Some(state) = device["Status"]["State"].as_str() else {
+                return false;
+            };
+            if !identities.insert((name, serial)) {
+                return false;
+            }
+            let labels = vec![
+                ("name", string(&device["Name"])),
+                ("serial", serial.to_owned()),
+            ];
+            add(
+                &mut staged,
+                "redfish_drive_health",
+                labels.clone(),
+                health(&device["Status"]["Health"]),
+            );
+            add(
+                &mut staged,
+                "redfish_drive_enabled",
+                labels.clone(),
+                f64::from(state == "Enabled"),
+            );
+            add(
+                &mut staged,
+                "redfish_drive_capacity_bytes",
+                labels,
+                capacity,
+            );
+            count += 1;
         }
-        let device = &devices[0];
-        let Some(name) = device["Name"].as_str().filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        let Some(serial) = nvme[0]["SerialNumber"].as_str().filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        let Some(capacity) = number(&device["CapacityBytes"]).filter(|n| n.is_finite() && *n > 0.0)
-        else {
-            return false;
-        };
-        if device["Status"]["Health"].as_str().is_none() {
-            return false;
-        }
-        let Some(state) = device["Status"]["State"].as_str() else {
-            return false;
-        };
-        if !identities.insert((name, serial)) {
-            return false;
-        }
-        let labels = vec![
-            ("name", string(&device["Name"])),
-            ("serial", string(&nvme[0]["SerialNumber"])),
-        ];
-        add(
-            &mut staged,
-            "redfish_drive_health",
-            labels.clone(),
-            health(&device["Status"]["Health"]),
-        );
-        add(
-            &mut staged,
-            "redfish_drive_enabled",
-            labels.clone(),
-            f64::from(state == "Enabled"),
-        );
-        add(
-            &mut staged,
-            "redfish_drive_capacity_bytes",
-            labels,
-            capacity,
-        );
-        count += 1;
     }
     if count == 0 {
         return false;
@@ -1712,6 +1747,49 @@ mod tests {
         assert!(!out
             .iter()
             .any(|m| m.name == "redfish_drive_life_left_percent"));
+    }
+
+    #[test]
+    fn b200_nvme_inventory_supports_controller_protocols_and_vmd_shared_storage_unit() {
+        let storage = json!({
+            "Members@odata.count": 2,
+            "Members": [
+                {
+                    "@odata.id": "/redfish/v1/Systems/System_0/Storage/StorageUnit_0",
+                    "StorageControllers": [
+                        {"Name": "USB_Controller0", "SupportedControllerProtocols": ["USB", "PCIe"]},
+                        {"Name": "VMD5_ControllerA", "AssetTag": "(NVMe_Controller_A)"},
+                        {"Name": "VMD5_ControllerB", "AssetTag": "(NVMe_Controller_B)"}
+                    ]
+                },
+                {
+                    "@odata.id": "/redfish/v1/Systems/System_0/Storage/StorageUnit_2",
+                    "StorageControllers": [
+                        {"Name": "NVMe_Controller_2", "SerialNumber": "X5B0A06RTLYJ", "SupportedControllerProtocols": ["NVMe", "PCIe"]}
+                    ]
+                }
+            ]
+        });
+        let simple = json!({
+            "Members@odata.count": 4,
+            "Members": [
+                {"Id": "0", "Name": "USB_Controller0", "Links": {"Storage": {"@odata.id": "/redfish/v1/Systems/System_0/Storage/StorageUnit_0"}}},
+                {"Id": "A", "Name": "VMD5_ControllerA", "Links": {"Storage": {"@odata.id": "/redfish/v1/Systems/System_0/Storage/StorageUnit_0"}},
+                 "Devices": [{"Name": "NVME10", "CapacityBytes": 960197124096_u64, "Status": {"Health": "OK", "State": "Enabled"}}]},
+                {"Id": "B", "Name": "VMD5_ControllerB", "Links": {"Storage": {"@odata.id": "/redfish/v1/Systems/System_0/Storage/StorageUnit_0"}},
+                 "Devices": [{"Name": "NVME9", "CapacityBytes": 960197124096_u64, "Status": {"Health": "OK", "State": "Enabled"}}]},
+                {"Id": "2", "Name": "NVMe_Controller_2", "Links": {"Storage": {"@odata.id": "/redfish/v1/Systems/System_0/Storage/StorageUnit_2"}},
+                 "Devices": [{"Name": "NVME7", "CapacityBytes": 3840755982336_u64, "Status": {"Health": "OK", "State": "Enabled"}}]}
+            ]
+        });
+        let mut out = vec![];
+        assert!(b300_nvme_inventory(&mut out, &storage, &simple));
+        assert_eq!(
+            out.iter()
+                .find(|m| m.name == "redfish_nvme_drive_count")
+                .map(|m| m.value),
+            Some(3.0)
+        );
     }
 
     #[test]
