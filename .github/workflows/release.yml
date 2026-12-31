@@ -2,12 +2,14 @@ name: Release
 
 # Controlled publication only: no push, no tag event, no schedule. A human
 # runs `just release <version>` (or `just dry-run <version>`), which dispatches
-# this workflow explicitly. The CI workflow is reused as the quality gate.
+# this workflow explicitly, or dispatches it from main with a new version tag.
+# The CI workflow is reused as the quality gate. A missing tag is created here,
+# only after the gate and the image checks passed on that exact commit.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to build and publish, e.g. v0.2.9. Must already exist on the remote."
+        description: "Version tag to build and publish, e.g. v0.2.9. Created on the dispatched main commit if it does not exist yet."
         required: true
         type: string
       dry_run:
@@ -47,11 +49,35 @@ jobs:
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag must match vX.Y.Z"; exit 1; }
 
-      - name: Checkout tagged source
+      - name: Checkout dispatched source
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
           fetch-depth: 0
+
+      - name: Resolve the release commit
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main
+          if git ls-remote --exit-code origin "refs/tags/$TAG" >/dev/null; then
+            git fetch --quiet --force origin "refs/tags/$TAG:refs/tags/$TAG"
+            COMMIT=$(git rev-parse "refs/tags/$TAG^{commit}")
+            CREATE_TAG=false
+            # The gate tested GITHUB_SHA, so only that commit may be published.
+            if [[ "$DRY_RUN" != "true" && "$COMMIT" != "$GITHUB_SHA" ]]; then
+              echo "::error::$TAG already points to $COMMIT, not to the dispatched commit $GITHUB_SHA"; exit 1
+            fi
+          else
+            STATUS=$?
+            [[ "$STATUS" == 2 ]] || { echo "::error::cannot read remote tags"; exit 1; }
+            [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "::error::a new tag can only be created from main"; exit 1; }
+            COMMIT="$GITHUB_SHA"
+            CREATE_TAG=true
+          fi
+          git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main || { echo "::error::$COMMIT is not on main"; exit 1; }
+          git checkout --quiet --detach "$COMMIT"
+          echo "CREATE_TAG=$CREATE_TAG" >> "$GITHUB_ENV"
 
       - name: Verify Cargo.toml version and resolve source SHA
         run: |
@@ -138,6 +164,16 @@ jobs:
             dist/redfish-exporter-${{ inputs.tag }}-linux-x86_64.tar.gz
             dist/redfish-exporter-${{ inputs.tag }}-linux-x86_64
             dist/SHA256SUMS
+
+      - name: Create the release tag
+        if: ${{ inputs.dry_run == false && env.CREATE_TAG == 'true' }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$SOURCE_SHA" -m "redfish-exporter $TAG"
+          # Never forced: an existing remote tag makes this step fail.
+          git push origin "refs/tags/$TAG"
 
       - name: Push verified image to Docker Hub
         if: ${{ inputs.dry_run == false && inputs.push_images == true }}

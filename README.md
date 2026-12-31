@@ -26,7 +26,7 @@ The container image is built locally; this repository does not automatically pub
 
 ## Releasing
 
-Releases are **controlled and manual**: no push, tag or schedule event creates a tag, a binary or a Release. `just` is the entry point (`winget install --id Casey.Just` on Windows, `brew install just` on macOS); `scripts/release.sh` is the underlying implementation and can also be invoked directly.
+Releases are **controlled and manual**: no push, tag or schedule event creates a tag, a binary or a Release; every publication starts from an explicit manual dispatch. `just` is the entry point (`winget install --id Casey.Just` on Windows, `brew install just` on macOS); `scripts/release.sh` is the underlying implementation and can also be invoked directly.
 
 ```bash
 just ci                      # dispatch the CI gate on main, wait for rust/image/image-ready
@@ -35,6 +35,8 @@ just release 0.2.9           # preflight -> CI -> annotated tag -> push -> relea
 just dry-run 0.2.8           # build/verify assets for an existing tag; no Release mutation
 just verify-release 0.2.8    # re-download published assets and check SHA256SUMS
 ```
+
+Where tags cannot be pushed, dispatch `release.yml` from `main` with the new version tag instead. It creates the annotated tag itself, after the CI gate and image checks pass and before any image is pushed. It refuses a commit that is not on `main`, a version that differs from `Cargo.toml`, and an existing tag that points to another commit.
 
 Before `just release`, bump `version` in `Cargo.toml` (and `Cargo.lock`) and commit it to `main`. `release.yml` reuses `ci.yml` through `workflow_call` as its quality gate, builds and verifies the `linux/amd64` container image from the fixed Dockerfile on an Ubuntu runner (`--version` must match the tagged source SHA), pushes that verified `$TAG` image to the configured Docker Hub (`DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`) and ACR (`ACR_URL` / `ACR_USERNAME` / `ACR_PASSWORD`) registries by default (`push_images: true`, skipped on `dry_run: true`), and publishes three Linux x86_64 binary assets to GitHub Releases: `redfish-exporter-vX.Y.Z-linux-x86_64.tar.gz` (binary with executable bit plus `README.txt`), the standalone `redfish-exporter-vX.Y.Z-linux-x86_64` binary, and `SHA256SUMS`. The same binary assets are retained as a workflow artifact for audit. `release.yml` is the only workflow holding `contents: write`, scoped to its publish job; CI keeps `contents: read`.
 

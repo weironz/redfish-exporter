@@ -35,6 +35,10 @@ GitHub Actions 的完整提交 SHA。运行时检查使用 `--network none`、�
 workflow artifact 供审计）。`just dry-run <version>`（`dry_run=true`）只构建校验，
 不推送镜像也不改动已发布的 Release。
 
+无法推送 tag 的环境可以在 `main` 上直接触发 `release.yml` 并填写新版本号：门禁和镜像
+校验通过后、推送镜像之前，由工作流在被触发的提交上创建附注 tag。提交不在 `main` 上、
+版本号与 `Cargo.toml` 不一致，或同名 tag 已指向其他提交时，发布直接失败。
+
 `release.yml` 是仓库中唯一持有 `contents: write` 及镜像仓库推送凭据的工作流，且仅在
 发布 job 内生效；`ci.yml` 仍保持 `contents: read` 且无推送凭据。所有工作流均不由
 push 或 tag 事件自动触发，也不执行任何生产部署；IDC 灰度与上线仍需单独授权。
