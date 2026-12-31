@@ -11,12 +11,18 @@ use tokio::sync::{Mutex, Semaphore};
 
 mod cpu_members;
 pub mod gpu_memory;
+mod ipmi;
 mod sensors;
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const BACKOFF_BASE: u64 = 180;
 const BACKOFF_MAX: u64 = 1800;
 const MAX_REQUESTS_PER_SCRAPE: usize = 96;
+/// PSU AC input sensors of the 1U10E, whose Redfish service reports no PSU power.
+const IPMI_1U10E_INPUTS: [&str; 2] = ["PWR_PSU1_PIN", "PWR_PSU2_PIN"];
+/// Repeated failed logins could lock the shared monitoring account, so back off quickly.
+const IPMI_BACKOFF_BASE: u64 = 900;
+const IPMI_BACKOFF_MAX: u64 = 14_400;
 const POWER_UNKNOWN: u8 = 0;
 const POWER_ON: u8 = 1;
 const POWER_OFF: u8 = 2;
@@ -100,8 +106,30 @@ struct Circuit {
     timeouts: u32,
 }
 
+/// IPMI lookup hints and failure backoff, separate from the Redfish circuit.
+#[derive(Default)]
+struct IpmiState {
+    records: Option<ipmi::Records>,
+    until: Option<Instant>,
+    strikes: u32,
+}
+
+impl IpmiState {
+    /// The first failure retries on the next scrape; later ones wait 15 min, 30 min .. 4 h.
+    fn note_failure(&mut self) {
+        self.strikes = self.strikes.saturating_add(1);
+        self.until = (self.strikes > 1).then(|| {
+            let factor = 1u64 << (self.strikes - 2).min(8);
+            Instant::now() + Duration::from_secs((IPMI_BACKOFF_BASE * factor).min(IPMI_BACKOFF_MAX))
+        });
+    }
+}
+
 pub struct Target {
     base: reqwest::Url,
+    /// Set only for profiles that read input power over IPMI.
+    ipmi_address: Option<Ipv4Addr>,
+    ipmi: Mutex<IpmiState>,
     address: String,
     credential_ref: Option<String>,
     username: String,
@@ -189,7 +217,10 @@ impl Target {
             bail!("invalid private BMC target or missing credentials");
         }
         let base = reqwest::Url::parse(&format!("https://{address}/"))?;
-        Self::with_base(config, base)
+        let ipmi_address = (config.profile == Profile::Asrockrack1u10e).then_some(address);
+        let mut target = Self::with_base(config, base)?;
+        target.ipmi_address = ipmi_address;
+        Ok(target)
     }
 
     fn with_base(config: TargetConfig, base: reqwest::Url) -> Result<Self> {
@@ -207,6 +238,8 @@ impl Target {
             .build()?;
         Ok(Self {
             base,
+            ipmi_address: None,
+            ipmi: Mutex::new(IpmiState::default()),
             address: config.address,
             credential_ref: config.credential_ref,
             username: config.username,
@@ -779,12 +812,65 @@ async fn collect_cpu_chassis(
     }
 }
 
+/// Runs after the Redfish requests, under the same per-BMC lock, so the two never overlap.
+/// A failure only fails `chassis_input`; it is not a Redfish error and never yields a zero.
+async fn collect_ipmi_input_power(
+    name: &str,
+    target: &Target,
+    inflight: &Semaphore,
+    out: &mut Collection,
+) {
+    let Some(address) = target.ipmi_address else {
+        return;
+    };
+    let mut state = target.ipmi.lock().await;
+    if out.blocked || state.until.is_some_and(|until| Instant::now() < until) {
+        out.failed_groups.insert("chassis_input");
+        return;
+    }
+    let Ok(_permit) = inflight.acquire().await else {
+        return;
+    };
+    let (username, password) = (target.username.clone(), target.password.clone());
+    let mut records = state.records.take();
+    let round = tokio::task::spawn_blocking(move || {
+        let result = ipmi::input_power(
+            address.into(),
+            &username,
+            &password,
+            &IPMI_1U10E_INPUTS,
+            &mut records,
+        );
+        (result, records)
+    })
+    .await;
+    let reason = match round {
+        Ok((Ok(watts), records)) => {
+            *state = IpmiState {
+                records,
+                ..Default::default()
+            };
+            metrics::ipmi_chassis_input_power(&mut out.samples, watts);
+            return;
+        }
+        Ok((Err(error), records)) => {
+            state.records = records;
+            error.reason()
+        }
+        Err(_) => "worker",
+    };
+    state.note_failure();
+    out.failed_groups.insert("chassis_input");
+    tracing::warn!(target = name, reason, "IPMI input power round failed");
+}
+
 pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Collection {
     let b300_thermal_groups = target.profile == Profile::AsrockrackB3008u16x;
-    let cpu_chassis_input = matches!(
-        target.profile,
-        Profile::TyanB8037 | Profile::Asrockrack1u12e
-    );
+    let cpu_chassis_input = target.ipmi_address.is_some()
+        || matches!(
+            target.profile,
+            Profile::TyanB8037 | Profile::Asrockrack1u12e
+        );
     if let Some(forbidden) = target.blocked().await {
         let mut failed_groups: std::collections::BTreeSet<&'static str> =
             ["health", "compute", "drives", "network", "power"].into();
@@ -863,6 +949,7 @@ pub async fn collect(name: &str, target: &Target, inflight: &Semaphore) -> Colle
 
     if !b300_thermal_groups {
         collect_cpu(name, target, inflight, &mut out, &system).await;
+        collect_ipmi_input_power(name, target, inflight, &mut out).await;
         return out;
     }
 
@@ -1930,5 +2017,81 @@ mod tests {
         assert!(rendered.contains("redfish_scrape_complete{target=\"B200-24\"} 1\n"));
         assert!(rendered.contains("redfish_group_success{target=\"B200-24\",group=\"gpu\"} 1\n"));
         task.abort();
+    }
+
+    fn configured(profile: Profile) -> Target {
+        Target::new(TargetConfig {
+            address: "10.0.0.1".into(),
+            credential_ref: None,
+            username: "test".into(),
+            password: "secret".into(),
+            insecure_tls: true,
+            profile,
+            slow_drive_wear: false,
+            gpu_memory_state: false,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn only_the_1u10e_profile_uses_ipmi() {
+        for (profile, expected) in [
+            (Profile::AsrockrackB3008u16x, false),
+            (Profile::TyanB8037, false),
+            (Profile::Asrockrack1u12e, false),
+            (Profile::Asrockrack1u10e, true),
+        ] {
+            assert_eq!(configured(profile).ipmi_address.is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn ipmi_backoff_spares_one_failure_then_grows_to_its_cap() {
+        let mut state = IpmiState::default();
+        state.note_failure();
+        assert!(state.until.is_none());
+        for expected in [900, 1800, 3600, 7200, 14_400, 14_400, 14_400] {
+            state.note_failure();
+            let wait = state.until.unwrap() - Instant::now();
+            assert!(wait <= Duration::from_secs(expected));
+            assert!(wait > Duration::from_secs(expected - 5));
+        }
+    }
+
+    #[tokio::test]
+    async fn ipmi_backoff_fails_only_the_input_group_and_emits_no_value() {
+        let target = configured(Profile::Asrockrack1u10e);
+        target.ipmi.lock().await.until = Some(Instant::now() + Duration::from_secs(60));
+        let mut out = Collection {
+            up: true,
+            errors: 0,
+            cpu_chassis_input: true,
+            ..Collection::failed()
+        };
+        collect_ipmi_input_power("CPU", &target, &Semaphore::new(1), &mut out).await;
+        assert!(out.samples.is_empty());
+        assert_eq!(out.errors, 0);
+        assert_eq!(out.failed_groups, ["chassis_input"].into());
+        let rendered = metrics::render("CPU", out, 0.1);
+        assert!(
+            rendered.contains("redfish_group_success{target=\"CPU\",group=\"chassis_input\"} 0\n")
+        );
+        assert!(!rendered.contains("redfish_chassis_input_power_watts{"));
+    }
+
+    #[test]
+    fn ipmi_input_power_marks_the_input_group_successful() {
+        let mut out = Collection {
+            up: true,
+            errors: 0,
+            cpu_chassis_input: true,
+            ..Collection::failed()
+        };
+        metrics::ipmi_chassis_input_power(&mut out.samples, 248.);
+        let rendered = metrics::render("CPU", out, 0.1);
+        assert!(rendered.contains("redfish_chassis_input_power_watts{target=\"CPU\"} 248\n"));
+        assert!(
+            rendered.contains("redfish_group_success{target=\"CPU\",group=\"chassis_input\"} 1\n")
+        );
     }
 }

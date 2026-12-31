@@ -896,6 +896,11 @@ pub fn asrockrack_1u12e_chassis_input_power(out: &mut Vec<Metric>, value: &Value
     });
 }
 
+/// Whole-chassis AC input already summed from the BMC's IPMI PSU sensors.
+pub fn ipmi_chassis_input_power(out: &mut Vec<Metric>, watts: f64) {
+    add(out, "redfish_chassis_input_power_watts", vec![], watts);
+}
+
 fn chassis_input_power(
     out: &mut Vec<Metric>,
     value: &Value,

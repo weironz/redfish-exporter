@@ -57,6 +57,16 @@ Select a versioned profile per target. `profile` is an exact allowlisted value, 
 
 CPU profiles collect system/chassis health, power state, CPU/DIMM inventory, storage and NIC details when the BMC advertises them. Thermal, PowerSupplies-entry and sensor metrics appear only for advertised, successfully read resources. These entries do not establish physical PSU inventory. Missing links do not become zeros. No CPU model is queried for HGX/GPU endpoints. Profile differences and paths are grounded in read-only capability surveys; real output values still require one authorized canary per model and firmware version. ReadyIDC's 1U12E system reports board model `SP2C741D32TM3`; this is retained as observed BMC inventory, not used to overwrite the operator-declared chassis model `1U12E-EGS2-EVAC`.
 
+### 1U10E input power over IPMI
+
+The `asrockrack_1u10e` BMC returns no `PowerSupplies` entries, zero `PowerMetrics` and placeholder PSU sensor values over Redfish, but its IPMI sensors `PWR_PSU1_PIN` and `PWR_PSU2_PIN` hold the real PSU input power. For this profile only, the exporter reads those two sensors with a built-in IPMI v2.0 client (no `ipmitool`, no extra container) and emits their sum as `redfish_chassis_input_power_watts`, the same metric as the other profiles.
+
+- Requires UDP 623 from the exporter to the BMC. It uses the target's existing `username`/`password`, in a session requested at User privilege, and sends only Reserve SDR Repository, Get SDR and Get Sensor Reading.
+- It runs after the Redfish requests under the same per-BMC lock, so the two protocols never overlap. A round stops issuing commands after 25 seconds.
+- Both sensors must be readable, or no value is emitted. The sensor name, unit and conversion factors are re-read from the BMC every round.
+- A failure sets `redfish_group_success{group="chassis_input"}` to 0 and does not count as a Redfish scrape error. After two consecutive failures it backs off for 15 minutes, doubling up to 4 hours, to avoid locking the shared account.
+- Readings come in 8 W steps per PSU, a BMC limit.
+
 Environment variables:
 
 | Variable | Default | Purpose |

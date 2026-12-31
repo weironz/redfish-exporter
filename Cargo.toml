@@ -1,6 +1,6 @@
 [package]
 name = "redfish-exporter"
-version = "0.2.13"
+version = "0.2.14"
 edition = "2021"
 description = "Read-only Prometheus exporter for B300, TYAN and ASRockRack BMC Redfish telemetry"
 
@@ -9,6 +9,7 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 axum = "0.8"
 futures-util = "0.3"
+ipmi = { version = "0.1.2", default-features = false, features = ["blocking"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
